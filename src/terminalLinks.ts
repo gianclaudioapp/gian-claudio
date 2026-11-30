@@ -5,8 +5,9 @@ import type { IDecoration, IDisposable, ILink, Terminal } from "@xterm/xterm";
 import { invoke } from "@tauri-apps/api/core";
 import { PLACEHOLDER_RE, refOf, type PasteRef } from "./pastes";
 
-/** Terminal colors: a highlighted link is drawn in negative (text color as background). */
-export interface LinkColors { fg: string; bg: string }
+/** Terminal colors: a highlighted link is drawn in negative (text color as background);
+ *  paste placeholders are always drawn in `paste`, so they stand out like links. */
+export interface LinkColors { fg: string; bg: string; paste?: string }
 
 /** Where the user's text lives, cell by cell: string index → 1-based buffer cell. */
 interface LogicalLine {
@@ -102,9 +103,12 @@ export function registerTerminalLinks(xterm: Terminal, cwd: string, colors: Link
     },
   });
 
+  const tint = pastes && colors.paste ? tintPlaceholders(xterm, colors.paste) : null;
+
   return {
     dispose() {
       provider.dispose();
+      tint?.dispose();
       highlight(false);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("keyup", onKey, true);
@@ -205,6 +209,80 @@ function invertRange(xterm: Terminal, link: ILink, colors: LinkColors): IDecorat
     }
   }
   return out;
+}
+
+/**
+ * Color the paste placeholders on screen. After each render, the visible rows
+ * are scanned; decorations are kept by row, column and text, so an unchanged
+ * screen adds nothing (and doesn't render again), while placeholders that moved
+ * or vanished (Claude Code redraws its prompt) lose theirs.
+ */
+function tintPlaceholders(xterm: Terminal, color: string): IDisposable {
+  const live = new Map<string, IDecoration[]>();
+  let frame = 0;
+
+  function scan() {
+    frame = 0;
+    const buf = xterm.buffer.active;
+    const seen = new Set<string>();
+    const done = new Set<number>(); // first row of each logical line already scanned
+    for (let row = buf.viewportY; row < buf.viewportY + xterm.rows; row++) {
+      let first = row;
+      while (first > 0 && buf.getLine(first)?.isWrapped) first--;
+      if (done.has(first)) continue;
+      done.add(first);
+      const line = logicalLine(xterm, row);
+      if (!line || !/\[(?:Pasted text|Image) #/.test(line.text)) continue;
+      for (const m of line.text.matchAll(PLACEHOLDER_RE)) {
+        const start = line.cells[m.index!];
+        const end = line.cells[m.index! + m[0].length - 1];
+        if (!start || !end) continue;
+        const key = `${start.y}:${start.x}:${m[0]}`;
+        seen.add(key);
+        if (!live.has(key)) live.set(key, decorate(start, end));
+      }
+    }
+    for (const [key, decos] of live) {
+      if (!seen.has(key)) { decos.forEach((d) => d.dispose()); live.delete(key); }
+    }
+  }
+
+  function decorate(start: { x: number; y: number }, end: { x: number; y: number }): IDecoration[] {
+    const out: IDecoration[] = [];
+    const buf = xterm.buffer.active;
+    for (let y = start.y; y <= end.y; y++) {
+      const x0 = y === start.y ? start.x : 1;
+      const x1 = y === end.y ? end.x : xterm.cols;
+      try {
+        const marker = xterm.registerMarker(y - 1 - (buf.baseY + buf.cursorY));
+        if (!marker) continue;
+        // Bottom layer: the negative of a Ctrl+hover (top layer) wins over it.
+        const deco = xterm.registerDecoration({ marker, x: x0 - 1, width: x1 - x0 + 1, foregroundColor: color, layer: "bottom" });
+        if (deco) {
+          deco.onRender((el) => { el.style.pointerEvents = "none"; });
+          deco.onDispose(() => marker.dispose());
+          out.push(deco);
+        } else marker.dispose();
+      } catch {
+        // Only a color: without it the placeholder still works.
+      }
+    }
+    return out;
+  }
+
+  const render = xterm.onRender(() => { if (!frame) frame = requestAnimationFrame(scan); });
+  const scroll = xterm.onScroll(() => { if (!frame) frame = requestAnimationFrame(scan); });
+  frame = requestAnimationFrame(scan);
+
+  return {
+    dispose() {
+      cancelAnimationFrame(frame);
+      render.dispose();
+      scroll.dispose();
+      live.forEach((decos) => decos.forEach((d) => d.dispose()));
+      live.clear();
+    },
+  };
 }
 
 /** Screen rectangle of a link (its first to last row). */

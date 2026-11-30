@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-11-30 · Git in Hand
+
+### Added
+- Git actions in the git chip's popup. Commit, Stash and Branch open their own view (‹ goes back, × closes): commit picks its files, Claude can propose the message, author and signing can be changed for that commit only, and "Commit and push" does both. Stash puts the changes aside (new files too) and lists the stashes with Apply, Pop and Delete. Branch searches the local and remote branches, switches with a click, and creates one with the same type list as sandboxes (feature/, fix/…). Fetch, Pull (↓, fast-forward only) and Push (↑, or publishes a branch with no upstream) run with a click; the outcome shows at the bottom of the popup, with git's message in words and its details.
+- Stashes with Claude's summary: right after a stash, Claude writes a title (unless you named it) and a short summary, kept with the stash. A click on a stash opens its detail beside the chat, like a sandbox's panel: where it was made, the summary (to update or write), the files with their diff, and Apply, Pop and Delete.
+- While Claude works in the chat, Commit, Stash, Branch and Pull wait for it to finish; Fetch and Push stay available.
+
+### Changed
+- The git chip counts every change not committed yet, staged or not (before, only the unstaged ones), so the files staged from a terminal can be committed too.
+- The chat header shows the working folder with the git chip right after it. With more folders, a "+N" part next to the working folder lists them all (hover, click or Enter), the working one first; a click opens a folder.
+- Paste placeholders (`[Pasted text #N]`, `[Image #N]`) are drawn in the link color, so they stand out from the text around them.
+
 ## [0.2.1] - 2026-11-27
 
 ### Added

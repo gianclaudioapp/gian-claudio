@@ -1,5 +1,6 @@
 mod clipboard;
 mod gitinfo;
+mod gitops;
 mod history;
 mod links;
 mod pastes;
@@ -113,6 +114,19 @@ pub fn run() {
             clipboard::clipboard_read,
             clipboard::clipboard_write,
             gitinfo::git_info,
+            gitops::git_commit,
+            gitops::git_commit_message,
+            gitops::git_push,
+            gitops::git_pull,
+            gitops::git_fetch,
+            gitops::git_stash_list,
+            gitops::git_stash_push,
+            gitops::git_stash_do,
+            gitops::git_stash_files,
+            gitops::git_stash_diff,
+            gitops::git_stash_summarize,
+            gitops::git_branches,
+            gitops::git_switch,
             pastes::paste_lookup,
             pastes::paste_image_file,
             pastes::paste_open_text,

@@ -1,4 +1,4 @@
-import { Fragment, MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -19,9 +19,11 @@ import { SandboxPage } from "./SandboxPage";
 import { ChangesPanel } from "./ChangesPanel";
 import { BranchDialog, BranchInput } from "./BranchDialog";
 import { Cooking, CookingItem } from "./Cooking";
-import { GitChip, GitUntrustedChip } from "./GitChip";
+import { GitChip, GitUntrustedChip, type StashHooks } from "./GitChip";
+import { StashPanel } from "./StashPanel";
+import { FolderChip } from "./FolderChip";
 import { terminalActions } from "./Terminal";
-import { Account, AppState, Chat, Context, HistoryEntry, newId, timeAgo, accVars, uniqueDirName, workingDir, folderName, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
+import { Account, AppState, Chat, Context, HistoryEntry, newId, timeAgo, accVars, uniqueDirName, workingDir, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
 import { ReadOnlyChat } from "./ReadOnlyChat";
 import { SettingsPage } from "./SettingsPage";
 import { LaunchSpec, Terminal } from "./Terminal";
@@ -662,6 +664,38 @@ export default function App() {
     });
   }
 
+  /** Claude's proposal for a commit message of the working folder's changes (the git chip). */
+  async function proposeGitMessage(ctx: Context, paths: string[]): Promise<string | null> {
+    const s = stateRef.current;
+    if (!ctx.chat || !s || s.settings.summaryModel === "off") return null;
+    const acc = accountOf(ctx.accountId);
+    return api.gitCommitMessage({
+      dir: workingDir(ctx), paths, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
+      configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null, model: s.settings.summaryModel,
+    });
+  }
+
+  // ---- stashes of the working folder (git chip and detail panel) ---------------------
+  const [stashOpen, setStashOpen] = useState<Record<string, string>>({}); // context id → stash commit
+  const [stashSumm, setStashSumm] = useState<Record<string, boolean>>({}); // stash commit → Claude is writing
+  const [stashVer, setStashVer] = useState(0);
+  const canSummarizeStash = (ctx: Context) => !!ctx.chat && stateRef.current?.settings.summaryModel !== "off";
+
+  /** Claude's title (unless the user named it) and summary of a stash, kept with it. */
+  async function summarizeStash(ctx: Context, sha: string, title: string | null) {
+    const s = stateRef.current;
+    if (!ctx.chat || !s || s.settings.summaryModel === "off") return;
+    const acc = accountOf(ctx.accountId);
+    setStashSumm((x) => ({ ...x, [sha]: true }));
+    await api.gitStashSummarize({
+      dir: workingDir(ctx), sha, title, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
+      configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null,
+      model: s.settings.summaryModel, language: lang() === "it" ? "Italian" : "English",
+    });
+    setStashSumm((x) => ({ ...x, [sha]: false }));
+    setStashVer((v) => v + 1);
+  }
+
   async function branchSandbox(sb: Context, input: BranchInput) {
     const info = sb.sandbox!;
     const done = await api.sandboxBranch({
@@ -1116,6 +1150,12 @@ export default function App() {
               shellOpen={shellOpen} shellHint={shellHint} onToggleShell={() => toggleShell(activeCtx)}
               shellCount={shells[activeCtx.id]?.tabs.length ?? 0}
               repo={activeCtx.sandbox ? null : repo[workingDir(activeCtx)] ?? null} repoDir={workingDir(activeCtx)} onRepoRefresh={loadRepo}
+              proposeGit={activeCtx.chat && state.settings.summaryModel !== "off" ? (paths) => proposeGitMessage(activeCtx, paths) : undefined}
+              stash={{
+                summarizing: stashSumm, version: stashVer, canSummarize: canSummarizeStash(activeCtx),
+                onStashed: (sha, name) => { summarizeStash(activeCtx, sha, name || null); },
+                onOpen: (sha) => setStashOpen((x) => ({ ...x, [activeCtx.id]: sha })),
+              }}
               sandboxCount={sandboxesOf(activeCtx.id).length} onSandboxes={() => openTab(`sandboxes:${activeCtx.id}`)}
               changesCount={sbxFiles[activeCtx.id]?.length ?? 0} changesOpen={!!changesOpen[activeCtx.id]}
               onToggleChanges={() => setChangesOpen((x) => ({ ...x, [activeCtx.id]: !x[activeCtx.id] }))}
@@ -1170,6 +1210,13 @@ export default function App() {
               onClose={() => setChangesOpen((x) => ({ ...x, [activeCtx.id]: false }))}
               branch={activeCtx.sandbox.branch}
               onBranch={activeCtx.sandbox.kind === "git" && activeCtx.sandbox.repo ? () => setBranching(activeCtx) : undefined} />
+          )}
+          {activeCtx && !activeCtx.sandbox && stashOpen[activeCtx.id] && (
+            <StashPanel key={stashOpen[activeCtx.id]} dir={workingDir(activeCtx)} sha={stashOpen[activeCtx.id]}
+              summarizing={!!stashSumm[stashOpen[activeCtx.id]]} canSummarize={canSummarizeStash(activeCtx)} version={stashVer}
+              onSummarize={(title) => summarizeStash(activeCtx, stashOpen[activeCtx.id], title)}
+              onChanged={() => { loadRepo(); setStashVer((v) => v + 1); }}
+              onClose={() => setStashOpen((x) => { const next = { ...x }; delete next[activeCtx.id]; return next; })} />
           )}
           </div>
 
@@ -1243,11 +1290,11 @@ export default function App() {
   );
 }
 
-function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, onUsage, onRename, onNewChat, onHistory, onEdit, onDelete, shellOpen, shellHint, onToggleShell, shellCount, repo, repoDir, onRepoRefresh, onDetach, onOpenFolder, sandboxCount, onSandboxes, changesCount, changesOpen, onToggleChanges }: {
+function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, onUsage, onRename, onNewChat, onHistory, onEdit, onDelete, shellOpen, shellHint, onToggleShell, shellCount, repo, repoDir, onRepoRefresh, proposeGit, stash, onDetach, onOpenFolder, sandboxCount, onSandboxes, changesCount, changesOpen, onToggleChanges }: {
   ctx: Context; working: boolean; waiting: boolean; archiving: boolean; limits: AccountLimits | null; line: ContextLine | null; chatRef: ChatRef | null; onUsage: () => void;
   onRename: (name: string) => void; onNewChat: () => void; onHistory: () => void; onEdit: () => void; onDelete: () => void;
   shellOpen: boolean; shellHint: string; onToggleShell: () => void; shellCount: number;
-  repo: GitState | null; repoDir: string; onRepoRefresh: () => void;
+  repo: GitState | null; repoDir: string; onRepoRefresh: () => void; proposeGit?: (paths: string[]) => Promise<string | null>; stash: StashHooks;
   onDetach: () => void; onOpenFolder: () => void; sandboxCount: number; onSandboxes: () => void;
   changesCount: number; changesOpen: boolean; onToggleChanges: () => void;
 }) {
@@ -1277,16 +1324,13 @@ function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, o
           <Icon name="box" size={13} />{t("Sandbox · from {chat}", { chat: sbx.origin })}
         </button>
       )}
-      {!sbx && ctx.folders.map((f, i) => (
-        <Fragment key={f.path}>
-          <button className={`chip${i === ctx.workingIndex ? " wd" : ""}`} onClick={() => api.openFolder(f.path)}
-            title={i === ctx.workingIndex ? t("Working folder: {path} · click to open it", { path: f.path }) : t("Open the folder: {path}", { path: f.path })}>
-            <Icon name="folder" size={13} />{folderName(f.path)}
-          </button>
-          {i === ctx.workingIndex && repo?.repo && <GitChip status={repo.repo} dir={repoDir} onRefresh={onRepoRefresh} />}
-          {i === ctx.workingIndex && repo?.untrusted && <GitUntrustedChip path={repo.untrusted} onTrusted={onRepoRefresh} />}
-        </Fragment>
-      ))}
+      {!sbx && ctx.folders.length > 0 && (
+        <>
+          <FolderChip folders={ctx.folders.map((f) => f.path)} working={ctx.workingIndex} />
+          {repo?.repo && <GitChip key={repoDir} status={repo.repo} dir={repoDir} onRefresh={onRepoRefresh} working={working} proposeMessage={proposeGit} stash={stash} />}
+          {repo?.untrusted && <GitUntrustedChip path={repo.untrusted} onTrusted={onRepoRefresh} />}
+        </>
+      )}
       <div className="right">
         {archiving && <span className="why">{t("Saving the previous chat to the history…")}</span>}
         {waiting && <span className="why waiting-label"><span className="dot waiting" />{t("Claude is waiting for your answer")}</span>}

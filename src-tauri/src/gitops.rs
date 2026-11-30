@@ -1,0 +1,582 @@
+//! Git actions from the chip in the chat header, on the context's working
+//! folder: commit (only the files picked), push, pull, fetch, stash and
+//! branches. Author and signing are passed for one commit only (`git -c`), so
+//! neither the repo's configuration nor the global one changes. Git never
+//! prompts in a terminal (there is none): credentials come from the credential
+//! manager, which may open its own sign-in window, or fail with git's message.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store;
+
+/// Run git in `dir`; trimmed stdout on success, git's message as the error.
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    // No terminal to prompt in (stdin is closed, so git can't wait on it), but the
+    // credential manager may show its own sign-in window: GIT_TERMINAL_PROMPT=0
+    // would make it refuse to, and so would these when the app inherits them
+    // from a tool that launched it.
+    cmd.stdin(std::process::Stdio::null()).env_remove("GIT_TERMINAL_PROMPT").env_remove("GCM_INTERACTIVE");
+    if std::env::var_os("GIT_ASKPASS").is_some_and(|v| v.is_empty()) {
+        cmd.env_remove("GIT_ASKPASS");
+    }
+    cmd.arg("-C").arg(dir).args(args);
+    store::no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { err })
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+fn has_upstream(dir: &Path) -> bool {
+    git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok()
+}
+
+/// Push the current branch: to its upstream, or to the first remote (setting the upstream).
+fn push(dir: &Path) -> Result<(), String> {
+    if has_upstream(dir) {
+        return git(dir, &["push"]).map(drop);
+    }
+    let remote = git(dir, &["remote"])?.lines().next().map(str::to_string).ok_or("The repository has no remote.")?;
+    git(dir, &["push", "-u", &remote, "HEAD"]).map(drop)
+}
+
+// ---- commit -------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRequest {
+    dir: String,
+    /// The files picked, as the chip lists them (renames include the old path too).
+    paths: Vec<String>,
+    message: String,
+    author_name: String,
+    author_email: String,
+    sign: bool,
+    push: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDone {
+    commit: String,
+    pushed: bool,
+    /// What went wrong after the commit was made (the push).
+    warning: Option<String>,
+}
+
+#[tauri::command]
+pub async fn git_commit(req: CommitRequest) -> Result<CommitDone, String> {
+    blocking(move || commit(&req)).await
+}
+
+fn commit(req: &CommitRequest) -> Result<CommitDone, String> {
+    let dir = Path::new(&req.dir);
+    if req.paths.is_empty() {
+        return Err("Pick at least one file.".into());
+    }
+    if req.message.trim().is_empty() {
+        return Err("Write the commit message.".into());
+    }
+    // Stage just the picked paths (new and deleted files too), then commit only
+    // them: whatever else is in the index stays there, untouched.
+    let mut add = vec!["add", "-A", "--"];
+    add.extend(req.paths.iter().map(String::as_str));
+    git(dir, &add)?;
+    let msg_file = std::env::temp_dir().join(format!("gc-commit-{}-{}.txt", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    std::fs::write(&msg_file, req.message.trim()).map_err(|e| e.to_string())?;
+    let user_name = format!("user.name={}", req.author_name.trim());
+    let user_email = format!("user.email={}", req.author_email.trim());
+    let msg_path = msg_file.to_string_lossy().into_owned();
+    let mut args = vec![];
+    if !req.author_name.trim().is_empty() {
+        args.extend(["-c", &user_name]);
+    }
+    if !req.author_email.trim().is_empty() {
+        args.extend(["-c", &user_email]);
+    }
+    args.extend(["commit", "-q", "-F", &msg_path]);
+    if req.sign {
+        args.push("-S");
+    }
+    args.push("--");
+    args.extend(req.paths.iter().map(String::as_str));
+    let res = git(dir, &args);
+    let _ = std::fs::remove_file(&msg_file);
+    res?;
+    let mut done = CommitDone { commit: git(dir, &["rev-parse", "--short", "HEAD"])?, pushed: false, warning: None };
+    if req.push {
+        match push(dir) {
+            Ok(()) => done.pushed = true,
+            Err(e) => done.warning = Some(e),
+        }
+    }
+    Ok(done)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRequest {
+    dir: String,
+    paths: Vec<String>,
+    session_id: String,
+    cwd: String,
+    config_dir: Option<String>,
+    api_key_account: Option<String>,
+    model: String,
+}
+
+/// A commit message proposed by Claude for the picked files, in the style of the
+/// repo's recent commits. Reads the changes without touching the index.
+#[tauri::command]
+pub async fn git_commit_message(req: MessageRequest) -> Result<Option<String>, String> {
+    blocking(move || {
+        let dir = Path::new(&req.dir);
+        let mut diff_args = vec!["diff", "HEAD", "--stat", "--"];
+        diff_args.extend(req.paths.iter().map(String::as_str));
+        let mut stat = git(dir, &diff_args).unwrap_or_default();
+        let mut new_args = vec!["ls-files", "--others", "--exclude-standard", "--"];
+        new_args.extend(req.paths.iter().map(String::as_str));
+        let new_files = git(dir, &new_args).unwrap_or_default();
+        if !new_files.is_empty() {
+            stat.push_str("\nNew files:\n");
+            stat.push_str(&new_files);
+        }
+        if stat.trim().is_empty() {
+            return Ok(None);
+        }
+        let recent = git(dir, &["log", "-8", "--format=%s"]).unwrap_or_default();
+        let prompt = format!(
+            "Write the git commit message for these changes, made in this chat. Reply with the message only: \
+             a subject line of at most 72 characters, a blank line, then a short body. No quotes, no code fences. \
+             Match the language and style of the repository's recent subjects:\n{recent}\n\nThe changed files:\n{stat}"
+        );
+        let text = crate::history::ask_session(&req.session_id, &req.cwd, req.config_dir.as_deref(), req.api_key_account.as_deref(), &req.model, &prompt);
+        Ok(text.map(|t| t.trim().trim_matches('`').trim().to_string()))
+    })
+    .await
+}
+
+// ---- sync ----------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn git_push(dir: String) -> Result<(), String> {
+    blocking(move || push(Path::new(&dir))).await
+}
+
+/// Fast-forward only: a pull never makes a merge commit or leaves conflicts behind.
+#[tauri::command]
+pub async fn git_pull(dir: String) -> Result<(), String> {
+    blocking(move || git(Path::new(&dir), &["pull", "--ff-only"]).map(drop)).await
+}
+
+#[tauri::command]
+pub async fn git_fetch(dir: String) -> Result<(), String> {
+    blocking(move || git(Path::new(&dir), &["fetch", "--prune"]).map(drop)).await
+}
+
+// ---- stash ---------------------------------------------------------------------------
+
+/// What the app keeps next to a stash: Claude's title and summary. Git has no
+/// place for them, so they live in the app's data folder, by the stash's commit
+/// (which never changes), and go away with the stash.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StashNote {
+    title: String,
+    summary: String,
+    /// Unix ms.
+    at: u64,
+}
+
+fn note_path(sha: &str) -> std::path::PathBuf {
+    store::data_dir().join("stash-notes").join(format!("{}.json", store::safe_name(sha)))
+}
+
+fn read_note(sha: &str) -> Option<StashNote> {
+    serde_json::from_str(&std::fs::read_to_string(note_path(sha)).ok()?).ok()
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stash {
+    index: u32,
+    /// The stash's commit: its identity (the index shifts as stashes come and go).
+    sha: String,
+    /// The name given, or git's "WIP on …" text.
+    message: String,
+    branch: Option<String>,
+    /// Unix seconds.
+    time: i64,
+    files: u32,
+    /// Subject of the commit the stash was made on.
+    base: Option<String>,
+    note: Option<StashNote>,
+}
+
+#[tauri::command]
+pub async fn git_stash_list(dir: String) -> Result<Vec<Stash>, String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let list = git(dir, &["stash", "list", "--format=%gd%x00%H%x00%gs%x00%ct"])?;
+        let mut out = parse_stashes(&list);
+        for s in &mut out {
+            s.files = git(dir, &["stash", "show", "--include-untracked", "--name-only", &s.sha])
+                .or_else(|_| git(dir, &["stash", "show", "--name-only", &s.sha]))
+                .map(|t| t.lines().filter(|l| !l.is_empty()).count() as u32)
+                .unwrap_or(0);
+            s.base = git(dir, &["log", "-1", "--format=%s", &format!("{}^1", s.sha)]).ok().filter(|b| !b.is_empty());
+            s.note = read_note(&s.sha);
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// `stash@{0}\0<sha>\0On main: name\0<time>` per line; "WIP on main: abc subject" without a name.
+fn parse_stashes(s: &str) -> Vec<Stash> {
+    s.lines()
+        .filter_map(|l| {
+            let mut it = l.splitn(4, '\0');
+            let index = it.next()?.strip_prefix("stash@{")?.strip_suffix('}')?.parse().ok()?;
+            let sha = it.next()?.to_string();
+            let subject = it.next()?;
+            let time = it.next()?.parse().unwrap_or(0);
+            let (branch, message) = match subject.split_once(": ") {
+                Some((head, rest)) if head.starts_with("On ") => (Some(head[3..].to_string()), rest.to_string()),
+                Some((head, _)) if head.starts_with("WIP on ") => (Some(head[7..].to_string()), subject.to_string()),
+                _ => (None, subject.to_string()),
+            };
+            Some(Stash { index, sha, message, branch, time, files: 0, base: None, note: None })
+        })
+        .collect()
+}
+
+/// Stash the changes; resolves with the new stash's commit.
+#[tauri::command]
+pub async fn git_stash_push(dir: String, message: String, untracked: bool) -> Result<String, String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let before = git(dir, &["rev-parse", "-q", "--verify", "refs/stash"]).ok();
+        let mut args = vec!["stash", "push"];
+        if untracked {
+            args.push("--include-untracked");
+        }
+        let message = message.trim().to_string();
+        if !message.is_empty() {
+            args.extend(["-m", &message]);
+        }
+        git(dir, &args)?;
+        let after = git(dir, &["rev-parse", "-q", "--verify", "refs/stash"]).ok();
+        match after {
+            Some(sha) if Some(&sha) != before.as_ref() => Ok(sha),
+            _ => Err("No local changes to save.".into()),
+        }
+    })
+    .await
+}
+
+/// `action`: "apply", "pop" or "drop", on the stash at `index` once it is checked
+/// to still be `sha`. Pop and drop forget the stash's note.
+#[tauri::command]
+pub async fn git_stash_do(dir: String, index: u32, sha: String, action: String) -> Result<(), String> {
+    blocking(move || {
+        if !["apply", "pop", "drop"].contains(&action.as_str()) {
+            return Err(format!("Unknown stash action: {action}"));
+        }
+        let dir = Path::new(&dir);
+        let r = format!("stash@{{{index}}}");
+        if git(dir, &["rev-parse", &r]).ok().as_deref() != Some(sha.as_str()) {
+            return Err("The stashes changed in the meantime: open the list again.".into());
+        }
+        git(dir, &["stash", &action, &r])?;
+        if action != "apply" {
+            let _ = std::fs::remove_file(note_path(&sha));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// git's empty tree: the "before" of the untracked files a stash keeps.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashFile {
+    path: String,
+    /// "A", "M" or "D".
+    status: String,
+    added: Option<u32>,
+    removed: Option<u32>,
+    /// A new file stashed with --include-untracked (its diff is against nothing).
+    untracked: bool,
+}
+
+/// The files a stash holds, with their line counts.
+#[tauri::command]
+pub async fn git_stash_files(dir: String, sha: String) -> Result<Vec<StashFile>, String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let parent = format!("{sha}^1");
+        let mut out = vec![];
+        let names = git(dir, &["diff", "--name-status", "-z", "--no-renames", &parent, &sha])?;
+        let counts = numstat(&git(dir, &["diff", "--numstat", "-z", "--no-renames", &parent, &sha]).unwrap_or_default());
+        let mut it = names.split('\0').filter(|s| !s.is_empty());
+        while let (Some(st), Some(path)) = (it.next(), it.next()) {
+            let status = match st.chars().next() {
+                Some('A') => "A",
+                Some('D') => "D",
+                _ => "M",
+            };
+            let (added, removed) = counts.iter().find(|c| c.0 == path).map(|c| (c.1, c.2)).unwrap_or((None, None));
+            out.push(StashFile { path: path.to_string(), status: status.into(), added, removed, untracked: false });
+        }
+        let third = format!("{sha}^3");
+        if git(dir, &["rev-parse", "-q", "--verify", &third]).is_ok() {
+            for (path, added, removed) in numstat(&git(dir, &["diff", "--numstat", "-z", EMPTY_TREE, &third]).unwrap_or_default()) {
+                out.push(StashFile { path, status: "A".into(), added, removed, untracked: true });
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    })
+    .await
+}
+
+/// "added\tremoved\tpath\0" records; binary files show "-".
+fn numstat(s: &str) -> Vec<(String, Option<u32>, Option<u32>)> {
+    s.split('\0')
+        .filter_map(|r| {
+            let mut it = r.splitn(3, '\t');
+            let (a, d, p) = (it.next()?, it.next()?, it.next()?);
+            Some((p.to_string(), a.parse().ok(), d.parse().ok()))
+        })
+        .collect()
+}
+
+/// The diff of one file of a stash.
+#[tauri::command]
+pub async fn git_stash_diff(dir: String, sha: String, path: String, untracked: bool) -> Result<String, String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        if untracked {
+            git(dir, &["diff", EMPTY_TREE, &format!("{sha}^3"), "--", &path])
+        } else {
+            git(dir, &["diff", &format!("{sha}^1"), &sha, "--", &path])
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StashSummaryRequest {
+    dir: String,
+    sha: String,
+    /// The name the user gave: kept as the title (Claude only writes the summary).
+    title: Option<String>,
+    session_id: String,
+    cwd: String,
+    config_dir: Option<String>,
+    api_key_account: Option<String>,
+    model: String,
+    /// "Italian" or "English".
+    language: String,
+}
+
+/// Ask Claude for a title and a short summary of a stash, and keep them with it.
+#[tauri::command]
+pub async fn git_stash_summarize(req: StashSummaryRequest) -> Result<Option<StashNote>, String> {
+    blocking(move || {
+        let dir = Path::new(&req.dir);
+        let stat = git(dir, &["stash", "show", "--include-untracked", "--stat", &req.sha])
+            .or_else(|_| git(dir, &["stash", "show", "--stat", &req.sha]))
+            .unwrap_or_default();
+        if stat.trim().is_empty() {
+            return Ok(None);
+        }
+        let prompt = format!(
+            "These changes, made in this chat, were just put aside with git stash. Reply in {} with: \
+             on the first line, a short title (at most 60 characters) saying what the changes do; then a blank line; \
+             then 2 or 3 sentences summarizing them for the user. Plain prose: no headings, no lists, no quotes, \
+             no file-by-file detail. The stashed files:\n\n{stat}",
+            req.language
+        );
+        let Some(text) = crate::history::ask_session(&req.session_id, &req.cwd, req.config_dir.as_deref(), req.api_key_account.as_deref(), &req.model, &prompt) else {
+            return Ok(None);
+        };
+        let (title, summary) = split_note(&text);
+        let title = req.title.filter(|t| !t.trim().is_empty()).unwrap_or(title);
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let note = StashNote { title, summary, at };
+        let path = note_path(&req.sha);
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+        std::fs::write(&path, serde_json::to_string(&note).unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok(Some(note))
+    })
+    .await
+}
+
+/// Claude's reply: the title on the first line, the summary after it.
+fn split_note(text: &str) -> (String, String) {
+    let text = text.trim().trim_matches('`').trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let title = first.trim().trim_start_matches('#').trim().trim_matches(|c| c == '"' || c == '*').trim().to_string();
+    (title, rest.trim().to_string())
+}
+// ---- branches ------------------------------------------------------------------------
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Branch {
+    name: String,
+    /// The remote, for a branch only on a remote (no local branch with that name).
+    remote: Option<String>,
+    current: bool,
+    /// Unix seconds of its last commit.
+    time: i64,
+}
+
+#[tauri::command]
+pub async fn git_branches(dir: String) -> Result<Vec<Branch>, String> {
+    blocking(move || {
+        let out = git(Path::new(&dir), &["for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(committerdate:unix)%00%(HEAD)", "refs/heads", "refs/remotes"])?;
+        Ok(parse_branches(&out))
+    })
+    .await
+}
+
+fn parse_branches(s: &str) -> Vec<Branch> {
+    let mut local = vec![];
+    let mut remote = vec![];
+    for l in s.lines() {
+        let mut it = l.splitn(3, '\0');
+        let (Some(r), Some(t), head) = (it.next(), it.next(), it.next()) else { continue };
+        let time = t.parse().unwrap_or(0);
+        if let Some(name) = r.strip_prefix("refs/heads/") {
+            local.push(Branch { name: name.to_string(), remote: None, current: head == Some("*"), time });
+        } else if let Some(rest) = r.strip_prefix("refs/remotes/") {
+            let Some((rem, name)) = rest.split_once('/') else { continue };
+            if name != "HEAD" {
+                remote.push(Branch { name: name.to_string(), remote: Some(rem.to_string()), current: false, time });
+            }
+        }
+    }
+    remote.retain(|b| !local.iter().any(|l| l.name == b.name));
+    remote.dedup_by(|a, b| a.name == b.name);
+    local.extend(remote);
+    local
+}
+
+/// Switch to a branch. `create`: a new branch from HEAD; `remote`: a branch only
+/// on that remote, which gets a local branch tracking it. Uncommitted changes
+/// follow, or git refuses with its message.
+#[tauri::command]
+pub async fn git_switch(dir: String, name: String, create: bool, remote: Option<String>) -> Result<(), String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let name = name.trim();
+        if create {
+            if git(dir, &["check-ref-format", "--branch", name]).is_err() {
+                return Err(format!("\"{name}\" is not a valid branch name."));
+            }
+            return git(dir, &["switch", "-c", name]).map(drop);
+        }
+        match remote {
+            Some(r) => git(dir, &["switch", "--track", &format!("{r}/{name}")]).map(drop),
+            None => git(dir, &["switch", name]).map(drop),
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stashes() {
+        let s = "stash@{0}\0aaa\0On main: header cartelle\01764000000\nstash@{1}\0bbb\0WIP on feature/x: c79fe82 Release v0.1.0\01763000000";
+        assert_eq!(parse_stashes(s), [
+            Stash { index: 0, sha: "aaa".into(), message: "header cartelle".into(), branch: Some("main".into()), time: 1764000000, files: 0, base: None, note: None },
+            Stash { index: 1, sha: "bbb".into(), message: "WIP on feature/x: c79fe82 Release v0.1.0".into(), branch: Some("feature/x".into()), time: 1763000000, files: 0, base: None, note: None },
+        ]);
+    }
+
+    #[test]
+    fn splits_claude_note() {
+        assert_eq!(split_note("**Branch name check**\n\nAdds a check.\nAnd more."), ("Branch name check".into(), "Adds a check.\nAnd more.".into()));
+        assert_eq!(split_note("Only a title"), ("Only a title".into(), String::new()));
+    }
+
+    #[test]
+    fn parses_branches_and_hides_remote_copies() {
+        let s = "refs/heads/main\x00100\x00*\nrefs/heads/fix/a\x0090\x00 \nrefs/remotes/origin/HEAD\x00100\x00 \nrefs/remotes/origin/main\x00100\x00 \nrefs/remotes/origin/spike\x0080\x00 ";
+        let b = parse_branches(s);
+        let names: Vec<(&str, Option<&str>, bool)> = b.iter().map(|b| (b.name.as_str(), b.remote.as_deref(), b.current)).collect();
+        assert_eq!(names, [("main", None, true), ("fix/a", None, false), ("spike", Some("origin"), false)]);
+    }
+
+    #[test]
+    fn commits_only_the_picked_files_and_stashes() {
+        let d = std::env::temp_dir().join(format!("gc-gitops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| git(&d, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        std::fs::write(d.join("b.txt"), "two\n").unwrap();
+        g(&["add", "."]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "First"]);
+        std::fs::write(d.join("a.txt"), "ONE\n").unwrap();
+        std::fs::write(d.join("b.txt"), "TWO\n").unwrap();
+        std::fs::write(d.join("c.txt"), "new\n").unwrap();
+        let req = CommitRequest {
+            dir: d.to_string_lossy().into(),
+            paths: vec!["a.txt".into(), "c.txt".into()],
+            message: "Second\n\nBody".into(),
+            author_name: "Someone".into(),
+            author_email: "someone@example.com".into(),
+            sign: false,
+            push: false,
+        };
+        let done = commit(&req).unwrap();
+        assert!(!done.commit.is_empty());
+        assert_eq!(g(&["log", "-1", "--format=%an <%ae> %s"]), "Someone <someone@example.com> Second");
+        assert_eq!(g(&["show", "--name-only", "--format=", "HEAD"]), "a.txt\nc.txt");
+        assert_eq!(g(&["status", "--porcelain"]), " M b.txt");
+        // The repo's own configuration is untouched.
+        assert!(git(&d, &["config", "--local", "--get", "user.name"]).is_err());
+
+        let dir = d.to_string_lossy().into_owned();
+        let sha = tauri::async_runtime::block_on(git_stash_push(dir.clone(), "later".into(), true)).unwrap();
+        assert_eq!(g(&["status", "--porcelain"]), "");
+        assert!(tauri::async_runtime::block_on(git_stash_push(dir.clone(), "".into(), true)).is_err());
+        let list = tauri::async_runtime::block_on(git_stash_list(dir.clone())).unwrap();
+        assert_eq!((list.len(), list[0].message.as_str(), list[0].files, list[0].sha.as_str()), (1, "later", 1, sha.as_str()));
+        assert_eq!(list[0].base.as_deref(), Some("Second"));
+        let files = tauri::async_runtime::block_on(git_stash_files(dir.clone(), sha.clone())).unwrap();
+        let names: Vec<(&str, &str)> = files.iter().map(|f| (f.path.as_str(), f.status.as_str())).collect();
+        assert_eq!(names, [("b.txt", "M")]);
+        assert!(tauri::async_runtime::block_on(git_stash_diff(dir.clone(), sha.clone(), "b.txt".into(), false)).unwrap().contains("+TWO"));
+        assert!(tauri::async_runtime::block_on(git_stash_do(dir.clone(), 0, "wrong".into(), "pop".into())).is_err());
+        tauri::async_runtime::block_on(git_stash_do(dir.clone(), 0, sha, "pop".into())).unwrap();
+        assert_eq!(g(&["status", "--porcelain"]), " M b.txt");
+
+        tauri::async_runtime::block_on(git_switch(dir.clone(), "feature/x".into(), true, None)).unwrap();
+        assert_eq!(g(&["branch", "--show-current"]), "feature/x");
+        assert_eq!(g(&["status", "--porcelain"]), " M b.txt");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

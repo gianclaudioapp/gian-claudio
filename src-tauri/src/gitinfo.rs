@@ -1,7 +1,7 @@
 //! The git state of a context's working folder, for the chip in the chat
-//! header: branch, commits to push or pull, and the changes not staged yet
-//! (untracked files included) with their line counts. Read only: nothing here
-//! changes the repo.
+//! header: branch, commits to push or pull, and the changes not committed yet
+//! (staged or not, untracked files included) with their line counts against
+//! HEAD. Read only: nothing here changes the repo (the actions are in gitops).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,8 +15,11 @@ use crate::store;
 #[serde(rename_all = "camelCase")]
 pub struct GitFile {
     path: String,
-    /// "A" (new, untracked), "M" or "D".
+    /// "A" (new), "M" or "D".
     status: &'static str,
+    /// The old path of a rename (a commit of this file needs both).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orig: Option<String>,
     added: Option<u32>,
     removed: Option<u32>,
 }
@@ -93,17 +96,18 @@ fn read(dir: &Path) -> Result<GitInfo, String> {
     let status = run(dir, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])?;
     let mut info = parse_status(&status);
     if !info.files.is_empty() {
-        let counts = git(dir, &["diff", "--numstat", "-z", "--no-renames"]).map(|s| parse_numstat(&s)).unwrap_or_default();
+        let base: &[&str] = if info.head.is_some() { &["diff", "HEAD", "--numstat", "-z", "--no-renames"] } else { &["diff", "--cached", "--numstat", "-z", "--no-renames"] };
+        let counts = git(dir, base).map(|s| parse_numstat(&s)).unwrap_or_default();
         let mut untracked = 0;
         for f in &mut info.files {
-            if f.status == "A" {
+            if let Some(&(a, r)) = counts.get(&f.path) {
+                (f.added, f.removed) = (a, r);
+            } else if f.status == "A" {
                 untracked += 1;
                 if untracked <= COUNT_UNTRACKED {
                     f.added = count_lines(&dir.join(&f.path));
                     f.removed = f.added.map(|_| 0);
                 }
-            } else if let Some(&(a, r)) = counts.get(&f.path) {
-                (f.added, f.removed) = (a, r);
             }
         }
     }
@@ -118,7 +122,7 @@ fn read(dir: &Path) -> Result<GitInfo, String> {
 }
 
 /// `git status --porcelain=v2 --branch -z`: headers, then one record per path.
-/// Keeps only what is not staged: the worktree side of tracked files, and untracked files.
+/// Every path with a change not committed yet, staged or not, and untracked files.
 fn parse_status(s: &str) -> GitInfo {
     let mut info = GitInfo::default();
     let mut recs = s.split('\0').filter(|r| !r.is_empty());
@@ -142,7 +146,7 @@ fn parse_status(s: &str) -> GitInfo {
             continue;
         }
         if let Some(p) = r.strip_prefix("? ") {
-            info.files.push(GitFile { path: p.to_string(), status: "A", added: None, removed: None });
+            info.files.push(GitFile { path: p.to_string(), status: "A", orig: None, added: None, removed: None });
             continue;
         }
         let kind = r.as_bytes()[0];
@@ -153,18 +157,18 @@ fn parse_status(s: &str) -> GitInfo {
             b'u' => 10,
             _ => continue,
         };
-        if kind == b'2' {
-            recs.next(); // the original path of a rename
-        }
+        let orig = if kind == b'2' { recs.next().map(str::to_string) } else { None };
         let mut parts = r.splitn(fields + 1, ' ');
-        let y = parts.nth(1).and_then(|xy| xy.chars().nth(1)).unwrap_or('.');
+        let xy: Vec<char> = parts.nth(1).map(|s| s.chars().collect()).unwrap_or_default();
+        let (x, y) = (xy.first().copied().unwrap_or('.'), xy.get(1).copied().unwrap_or('.'));
         let Some(path) = parts.nth(fields - 2) else { continue };
-        let status = match y {
-            '.' => continue,
-            'D' => "D",
+        let status = match (x, y) {
+            ('.', '.') => continue,
+            (_, 'D') | ('D', _) => "D",
+            ('A', _) => "A",
             _ => "M",
         };
-        info.files.push(GitFile { path: path.to_string(), status, added: None, removed: None });
+        info.files.push(GitFile { path: path.to_string(), status, orig, added: None, removed: None });
     }
     info.files.sort_by(|a, b| a.path.cmp(&b.path));
     info
@@ -219,7 +223,8 @@ mod tests {
         assert_eq!(info.head.as_deref(), Some("f2a8800"));
         assert_eq!((info.ahead, info.behind, info.upstream), (2, 1, true));
         let files: Vec<(&str, &str)> = info.files.iter().map(|f| (f.path.as_str(), f.status)).collect();
-        assert_eq!(files, [("gone.css", "D"), ("new-name.ts", "M"), ("notes/new.md", "A"), ("src/a b.ts", "M")]);
+        assert_eq!(files, [("gone.css", "D"), ("new-name.ts", "M"), ("notes/new.md", "A"), ("src/a b.ts", "M"), ("staged-only.ts", "M")]);
+        assert_eq!(info.files[1].orig.as_deref(), Some("old-name.ts"));
     }
 
     #[test]
@@ -258,8 +263,8 @@ mod tests {
         assert_eq!(info.branch.as_deref(), Some("main"));
         assert_eq!(info.last_subject.as_deref(), Some("First"));
         assert_eq!(info.files, [
-            GitFile { path: "a.txt".into(), status: "M", added: Some(2), removed: Some(1) },
-            GitFile { path: "b.txt".into(), status: "A", added: Some(2), removed: Some(0) },
+            GitFile { path: "a.txt".into(), status: "M", orig: None, added: Some(2), removed: Some(1) },
+            GitFile { path: "b.txt".into(), status: "A", orig: None, added: Some(2), removed: Some(0) },
         ]);
         let _ = std::fs::remove_dir_all(&d);
     }

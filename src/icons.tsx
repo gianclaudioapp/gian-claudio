@@ -49,6 +49,10 @@ const paths = {
   branch: <><circle cx="6" cy="5" r="2.2" /><circle cx="6" cy="19" r="2.2" /><circle cx="18" cy="7" r="2.2" /><path d="M6 7.2v9.6M18 9.2c0 4-4 5-12 6" /></>,
   arrowUp: <path d="M12 19V5M6 11l6-6 6 6" />,
   arrowDown: <path d="M12 5v14M6 13l6 6 6-6" />,
+  commit: <><circle cx="12" cy="12" r="3.5" /><path d="M3 12h5.5M15.5 12H21" /></>,
+  stash: <><path d="M4 7h16v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" /><path d="M5 12v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6M10 16h4M8 4h8" /></>,
+  chevronLeft: <path d="m15 18-6-6 6-6" />,
+  cloud: <path d="M7 18a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.5 1.5A3.8 3.8 0 0 1 17.5 18z" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof paths;

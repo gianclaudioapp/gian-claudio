@@ -132,7 +132,7 @@ export function Terminal({ spec, visible, onActivity, onExit, onTitle, fontSize,
     // Claude chat, paste placeholders too: hover previews, click opens.
     const pastes = spec.program ? null : new PasteTracker(spec.chat ?? null, () => placeholdersNearBottom(xterm));
     tracker.current = pastes;
-    const links = registerTerminalLinks(xterm, spec.cwd, { fg: FG, bg: BG }, pastes ? {
+    const links = registerTerminalLinks(xterm, spec.cwd, { fg: FG, bg: BG, paste: theme.blue }, pastes ? {
       peek(ref, anchor) {
         if (!ref || !anchor) return closePeek();
         window.clearTimeout(peekTimer.current);

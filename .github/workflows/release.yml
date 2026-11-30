@@ -39,6 +39,15 @@ jobs:
             exit 1
           fi
 
+      # A release may have a name, after its version in CHANGELOG.md:
+      # "## [0.3.0] - 2026-11-30 · Git in Hand" gives "Gian Claudio v0.3.0 · Git in Hand".
+      - name: Read the release name from the changelog
+        id: release
+        shell: bash
+        run: |
+          name=$(grep -m1 -F "## [${GITHUB_REF_NAME#v}]" CHANGELOG.md | sed -n 's/.* · //p')
+          echo "title=Gian Claudio $GITHUB_REF_NAME${name:+ · $name}" >> "$GITHUB_OUTPUT"
+
       - name: Build and create the draft release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -47,7 +56,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: Gian Claudio ${{ github.ref_name }}
+          releaseName: ${{ steps.release.outputs.title }}
           releaseBody: |
             See [CHANGELOG.md](https://github.com/gianclaudioapp/gian-claudio/blob/main/CHANGELOG.md) for what changed.
           releaseDraft: true

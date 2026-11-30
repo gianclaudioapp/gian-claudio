@@ -8,7 +8,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { BranchDone, GitInfo, api } from "./api";
 import { t, tn } from "./i18n";
 
-const TYPES = ["feature/", "fix/", "hotfix/", "refactor/", "chore/", "docs/", ""];
+export const TYPES = ["feature/", "fix/", "hotfix/", "refactor/", "chore/", "docs/", ""];
 
 export interface BranchInput {
   branch: string;

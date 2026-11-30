@@ -51,18 +51,28 @@ export interface HookStatus {
 }
 export interface SandboxSummary { text: string; at: number; base: string }
 export interface FileChange { path: string; status: "A" | "M" | "D"; added: number | null; removed: number | null }
-/** The git state of a working folder (see gitinfo.rs); the files are the changes not staged yet. */
+/** The git state of a working folder (see gitinfo.rs); the files are the changes not committed yet. */
+export interface RepoFile extends FileChange { /** Old path of a rename. */ orig?: string }
 export interface RepoStatus {
   branch: string | null;
   head: string | null;
   ahead: number;
   behind: number;
   upstream: boolean;
-  files: FileChange[];
+  files: RepoFile[];
   lastSubject: string | null;
   lastTime: number | null;
 }
 export interface GitState { repo: RepoStatus | null; untrusted: string | null }
+export interface StashNote { title: string; summary: string; at: number }
+export interface StashEntry {
+  index: number; sha: string; message: string; branch: string | null; time: number; files: number;
+  /** Subject of the commit the stash was made on. */ base: string | null;
+  note: StashNote | null;
+}
+export interface StashFile { path: string; status: "A" | "M" | "D"; added: number | null; removed: number | null; untracked: boolean }
+export interface BranchEntry { name: string; remote: string | null; current: boolean; time: number }
+export interface CommitDone { commit: string; pushed: boolean; warning: string | null }
 
 export const api = {
   sandboxDiff: (root: string, base: string, path: string) => invoke<string>("sandbox_diff", { root, base, path }).catch(() => ""),
@@ -82,6 +92,24 @@ export const api = {
   sandboxChanges: (root: string, base: string | null) => invoke<FileChange[]>("sandbox_changes", { root, base }).catch(() => [] as FileChange[]),
   sandboxScan: (dir: string) => invoke<SandboxScan>("sandbox_scan", { dir }),
   gitTrust: (path: string) => invoke("sandbox_git_trust", { path }),
+  // Git actions on a working folder (gitops.rs). They reject with git's message.
+  gitCommit: (req: { dir: string; paths: string[]; message: string; authorName: string; authorEmail: string; sign: boolean; push: boolean }) =>
+    invoke<CommitDone>("git_commit", { req }),
+  gitCommitMessage: (req: { dir: string; paths: string[]; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string }) =>
+    invoke<string | null>("git_commit_message", { req }).catch(() => null),
+  gitPush: (dir: string) => invoke("git_push", { dir }),
+  gitPull: (dir: string) => invoke("git_pull", { dir }),
+  gitFetch: (dir: string) => invoke("git_fetch", { dir }),
+  gitStashList: (dir: string) => invoke<StashEntry[]>("git_stash_list", { dir }),
+  /** Resolves with the new stash's commit. */
+  gitStashPush: (dir: string, message: string, untracked: boolean) => invoke<string>("git_stash_push", { dir, message, untracked }),
+  gitStashDo: (dir: string, index: number, sha: string, action: "apply" | "pop" | "drop") => invoke("git_stash_do", { dir, index, sha, action }),
+  gitStashFiles: (dir: string, sha: string) => invoke<StashFile[]>("git_stash_files", { dir, sha }),
+  gitStashDiff: (dir: string, sha: string, path: string, untracked: boolean) => invoke<string>("git_stash_diff", { dir, sha, path, untracked }).catch(() => ""),
+  gitStashSummarize: (req: { dir: string; sha: string; title: string | null; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string }) =>
+    invoke<StashNote | null>("git_stash_summarize", { req }).catch(() => null),
+  gitBranches: (dir: string) => invoke<BranchEntry[]>("git_branches", { dir }),
+  gitSwitch: (dir: string, name: string, create: boolean, remote: string | null) => invoke("git_switch", { dir, name, create, remote }),
   sandboxCreate: (req: { source: string; contextDir: string; id: string; carry: boolean; copy: string[] }) =>
     invoke<SandboxCreated>("sandbox_create", { req }),
   sandboxRemove: (meta: string, root: string, repo: string | null, work: string, configDir: string | null) =>
