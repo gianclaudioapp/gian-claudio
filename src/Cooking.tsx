@@ -4,6 +4,8 @@ import { useEffect, useRef } from "react";
 import { HookStatus } from "./api";
 import { Icon } from "./icons";
 import { t } from "./i18n";
+import { useEscape } from "./escape";
+import { keepInside } from "./ui";
 import { Account, accVars } from "./model";
 
 export interface CookingItem {
@@ -60,16 +62,12 @@ function asks(info: HookStatus | null): { text: string; code: string | null } {
 
 export function Cooking({ items, open, now, shortcut, onToggle, onClose, onOpen }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  useEscape(onClose, open);
   useEffect(() => {
     if (!open) return;
     const outside = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && onClose();
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("mousedown", outside);
-    window.addEventListener("keydown", key);
-    return () => {
-      window.removeEventListener("mousedown", outside);
-      window.removeEventListener("keydown", key);
-    };
+    return () => window.removeEventListener("mousedown", outside);
   }, [open, onClose]);
 
   const waiting = items.filter((i) => i.state === "waiting");
@@ -103,7 +101,7 @@ export function Cooking({ items, open, now, shortcut, onToggle, onClose, onOpen 
         {waiting.length > 0 && <span className="ck-n"><span className="dot waiting" />{waiting.length}</span>}
       </button>
       {open && (
-        <div className="ck-pop" role="dialog" aria-label={t("Cooking")}>
+        <div className="ck-pop" ref={keepInside} role="dialog" aria-label={t("Cooking")}>
           <div className="ck-h">
             <h3>{t("Cooking")}</h3>
             <span>{items.length === 0 ? t("nothing on the stove") : items.length === 1 ? t("1 active chat") : t("{n} active chats", { n: items.length })}</span>

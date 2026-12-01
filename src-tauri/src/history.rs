@@ -123,8 +123,12 @@ pub fn migrate_legacy_layout() {
                 if path.extension().and_then(|e| e.to_str()) != Some("md") {
                     continue;
                 }
+                // Runs at every start: only files whose first lines have the old keys are read whole.
+                if !read_head(&path, 512).contains("\nnome: ") {
+                    continue;
+                }
                 if let Some(updated) = std::fs::read_to_string(&path).ok().as_deref().and_then(english_history_file) {
-                    let _ = std::fs::write(&path, updated);
+                    let _ = store::write_atomic(&path, updated.as_bytes());
                 }
             }
         }
@@ -179,35 +183,57 @@ struct Msg {
     parts: Vec<String>,
 }
 
+#[cfg(test)]
 fn parse_transcript(raw: &str) -> Vec<Msg> {
     let mut out = Vec::new();
     for line in raw.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let kind = v["type"].as_str().unwrap_or("");
-        if (kind != "user" && kind != "assistant") || v["isMeta"].as_bool() == Some(true) || v["isSidechain"].as_bool() == Some(true) {
-            continue;
-        }
-        let time = v["timestamp"].as_str().unwrap_or("").to_string();
-        let mut parts = Vec::new();
-        match &v["message"]["content"] {
-            Value::String(s) => parts.push(clean_user_text(s)),
-            Value::Array(blocks) => {
-                for b in blocks {
-                    match b["type"].as_str() {
-                        Some("text") => parts.push(clean_user_text(b["text"].as_str().unwrap_or(""))),
-                        Some("tool_use") => parts.push(format!("> Tool: {}{}", b["name"].as_str().unwrap_or("?"), tool_detail(&b["input"]))),
-                        _ => {} // tool results and thinking stay out of the archive
-                    }
-                }
-            }
-            _ => {}
-        }
-        parts.retain(|p| !p.trim().is_empty());
-        if !parts.is_empty() {
-            out.push(Msg { user: kind == "user", time, parts });
-        }
+        parse_line(line, &mut out);
     }
     out
+}
+
+/// Read a transcript line by line (it can be hundreds of MB): never whole in
+/// memory, and a line that isn't valid UTF-8 is read lossily, not dropped.
+fn read_transcript(path: &Path) -> Option<Vec<Msg>> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => parse_line(&String::from_utf8_lossy(&buf), &mut out),
+        }
+    }
+    Some(out)
+}
+
+fn parse_line(line: &str, out: &mut Vec<Msg>) {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+    let kind = v["type"].as_str().unwrap_or("");
+    if (kind != "user" && kind != "assistant") || v["isMeta"].as_bool() == Some(true) || v["isSidechain"].as_bool() == Some(true) {
+        return;
+    }
+    let time = v["timestamp"].as_str().unwrap_or("").to_string();
+    let mut parts = Vec::new();
+    match &v["message"]["content"] {
+        Value::String(s) => parts.push(clean_user_text(s)),
+        Value::Array(blocks) => {
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("text") => parts.push(clean_user_text(b["text"].as_str().unwrap_or(""))),
+                    Some("tool_use") => parts.push(format!("> Tool: {}{}", b["name"].as_str().unwrap_or("?"), tool_detail(&b["input"]))),
+                    _ => {} // tool results and thinking stay out of the archive
+                }
+            }
+        }
+        _ => {}
+    }
+    parts.retain(|p| !p.trim().is_empty());
+    if !parts.is_empty() {
+        out.push(Msg { user: kind == "user", time, parts });
+    }
 }
 
 /// Slash-command wrappers become a readable line; everything else as typed.
@@ -301,7 +327,7 @@ pub(crate) fn ask_session(session_id: &str, cwd: &str, config_dir: Option<&str>,
 }
 
 /// Stop a summary that hangs, with the processes it started.
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("taskkill");
         c.args(["/PID", &pid.to_string(), "/T", "/F"]);
@@ -331,8 +357,7 @@ fn yaml(s: &str) -> String {
 
 fn save(req: SaveRequest) -> Result<Option<String>, String> {
     let Some(tpath) = pty::transcript_path(req.config_dir.as_deref(), &req.cwd, &req.session_id) else { return Ok(None) };
-    let Ok(raw) = std::fs::read_to_string(&tpath) else { return Ok(None) }; // chat never used
-    let msgs = parse_transcript(&raw);
+    let Some(msgs) = read_transcript(&tpath) else { return Ok(None) }; // chat never used
     if !msgs.iter().any(|m| m.user) {
         return Ok(None);
     }
@@ -359,10 +384,10 @@ fn save(req: SaveRequest) -> Result<Option<String>, String> {
     md.push_str(&format!("summary: {}\n", yaml(&summary_line)));
     md.push_str("important: false\n");
     md.push_str("---\n\n");
-    md.push_str(&format!("# {}\n\n", req.name));
-    md.push_str(&format!("{} – {} · {}\n\n", fmt_time(&start, "%Y-%m-%d %H:%M"), fmt_time(&end, "%H:%M"), req.cwd));
+    md.push_str(&format!("# {}\n\n", one_line(&req.name)));
+    md.push_str(&format!("{} – {} · {}\n\n", fmt_time(&start, "%Y-%m-%d %H:%M"), fmt_time(&end, "%H:%M"), one_line(&req.cwd)));
     md.push_str(&format!("## {SUMMARY}\n\n"));
-    md.push_str(summary.as_deref().unwrap_or("_Summary not available._"));
+    md.push_str(&summary.as_deref().map(demote_headings).unwrap_or_else(|| "_Summary not available._".into()));
     md.push_str(&format!("\n\n## {CONVERSATION}\n\n"));
     for m in &msgs {
         md.push_str(&format!("**{}** · {}\n\n", if m.user { "You" } else { "Claude" }, fmt_time(&m.time, "%H:%M")));
@@ -379,8 +404,38 @@ fn save(req: SaveRequest) -> Result<Option<String>, String> {
     let dir = history_dir(&req.context_dir).join(day);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = unique_path(&dir, &slug(&req.name));
-    std::fs::write(&path, md).map_err(|e| e.to_string())?;
+    store::write_atomic(&path, md.as_bytes()).map_err(|e| e.to_string())?;
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+/// Text for a single Markdown line (a chat name with a newline would break the file's structure).
+fn one_line(s: &str) -> String {
+    s.split(['\r', '\n']).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Claude's summaries go inside the file's own `## ` sections: their level 1 and 2
+/// headings become level 3 and 4, so none can pass for a section of the file.
+/// Inside code blocks only a line that is exactly one of the file's headings changes.
+fn demote_headings(text: &str) -> String {
+    let mut fence = false;
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare.trim_start().starts_with("```") || bare.trim_start().starts_with("~~~") {
+            fence = !fence;
+        }
+        let heading = bare.starts_with("# ") || bare.starts_with("## ") || bare == "#" || bare == "##";
+        if (heading && !fence) || is_file_heading(bare) {
+            out.push_str("##");
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// One of the section headings the app writes (`## Summary` and the like).
+fn is_file_heading(line: &str) -> bool {
+    [SUMMARY, DETAILED, CONVERSATION].iter().any(|t| line.strip_prefix("## ") == Some(t))
 }
 
 /// Save a finished chat to the context's history. Returns the file path, or
@@ -412,13 +467,66 @@ fn front_matter(text: &str) -> FrontMatter {
     map
 }
 
-/// Body of a `## <title>` section, up to the next `## `.
+/// Byte offset of the line `## <title>`, only as a whole line.
+fn find_heading(text: &str, title: &str) -> Option<usize> {
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']).strip_prefix("## ") == Some(title) {
+            return Some(pos);
+        }
+        pos += line.len();
+    }
+    None
+}
+
+/// What comes before the conversation: front matter, title and summaries.
+fn before_conversation(text: &str) -> &str {
+    &text[..find_heading(text, CONVERSATION).unwrap_or(text.len())]
+}
+
+/// Body of the file's `## <title>` section, up to the next of the file's own
+/// headings. Looked for before the conversation only, so a heading in a summary
+/// or in the chat itself never passes for one.
 fn section<'a>(text: &'a str, title: &str) -> Option<&'a str> {
-    let head = format!("\n## {title}\n");
-    let start = text.find(&head)? + head.len();
-    let rest = &text[start..];
-    let end = rest.find("\n## ").unwrap_or(rest.len());
+    let head = before_conversation(text);
+    let start = find_heading(head, title)?;
+    let rest = &head[start..];
+    let rest = &rest[rest.find('\n').map_or(rest.len(), |i| i + 1)..];
+    let end = [SUMMARY, DETAILED].iter().filter_map(|t| find_heading(rest, t)).min().unwrap_or(rest.len());
     Some(rest[..end].trim())
+}
+
+/// The first `max` bytes of a file, as text (cheap peeks at front matters).
+fn read_head(path: &Path, max: u64) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(max).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// A history file up to its conversation (which can be long): all that the list
+/// and the prompt of new chats need. At most 4 MB.
+fn read_header(path: &Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?).take(4 << 20);
+    let mut out = String::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                if line.trim_end_matches(['\r', '\n']).strip_prefix("## ") == Some(CONVERSATION) {
+                    break;
+                }
+                out.push_str(&line);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn entry_from(path: &Path, text: &str) -> HistoryEntry {
@@ -440,41 +548,59 @@ fn entry_from(path: &Path, text: &str) -> HistoryEntry {
     }
 }
 
-fn list_files(dir: &str) -> Vec<(PathBuf, String)> {
+/// The history files of a context.
+fn list_files(dir: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(days) = std::fs::read_dir(history_dir(dir)) else { return out };
     for day in days.flatten() {
         let Ok(files) = std::fs::read_dir(day.path()) else { continue };
         for f in files.flatten() {
             let path = f.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                out.push((path, text));
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                out.push(path);
             }
         }
     }
     out
 }
 
+/// Each history file up to its conversation (see [`read_header`]).
+fn list_headers(dir: &str) -> Vec<(PathBuf, String)> {
+    list_files(dir).into_iter().filter_map(|p| read_header(&p).map(|t| (p, t))).collect()
+}
+
+/// Run file-heavy work off the main thread (sync commands run on it, and freeze the window).
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-pub fn history_list(context_dir: String) -> Vec<HistoryEntry> {
-    let mut out: Vec<HistoryEntry> = list_files(&context_dir).iter().map(|(p, t)| entry_from(p, t)).collect();
-    out.sort_by(|a, b| b.start.cmp(&a.start));
-    out
+pub async fn history_list(context_dir: String) -> Vec<HistoryEntry> {
+    blocking(move || {
+        let mut out: Vec<HistoryEntry> = list_headers(&context_dir).iter().map(|(p, t)| entry_from(p, t)).collect();
+        out.sort_by(|a, b| b.start.cmp(&a.start));
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Raw JSONL transcript of a session, for the read-only view.
 #[tauri::command]
-pub fn transcript_read(config_dir: Option<String>, cwd: String, session_id: String) -> Option<String> {
-    let p = pty::transcript_path(config_dir.as_deref(), &cwd, &session_id)?;
-    std::fs::read_to_string(p).ok()
+pub async fn transcript_read(config_dir: Option<String>, cwd: String, session_id: String) -> Option<String> {
+    blocking(move || {
+        let p = pty::transcript_path(config_dir.as_deref(), &cwd, &session_id)?;
+        std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
+/// A history file named by the frontend: a .md inside the app's contexts folder, nowhere else.
 fn checked_history_path(path: &str) -> Result<PathBuf, String> {
     let p = PathBuf::from(path);
-    if !p.starts_with(store::data_dir()) || p.extension().and_then(|e| e.to_str()) != Some("md") {
+    if p.extension().and_then(|e| e.to_str()) != Some("md") || !store::strictly_inside(&p, &store::data_dir().join("contexts")) {
         return Err("Invalid path".into());
     }
     Ok(p)
@@ -482,8 +608,12 @@ fn checked_history_path(path: &str) -> Result<PathBuf, String> {
 
 /// Text of a history file (fallback when the transcript is gone).
 #[tauri::command]
-pub fn history_read_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(checked_history_path(&path)?).map_err(|e| e.to_string())
+pub async fn history_read_file(path: String) -> Result<String, String> {
+    blocking(move || {
+        let bytes = std::fs::read(checked_history_path(&path)?).map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await?
 }
 
 // ---- important chats -------------------------------------------------------------
@@ -533,7 +663,7 @@ pub async fn history_set_important(req: ImportantRequest) -> Result<HistoryEntry
         let path = checked_history_path(&req.path)?;
         let mut text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         text = set_front_matter(&text, "important", if req.important { "true" } else { "false" });
-        std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+        store::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())?;
 
         if req.important && section(&text, DETAILED).is_none() {
             let fm = front_matter(&text);
@@ -544,12 +674,8 @@ pub async fn history_set_important(req: ImportantRequest) -> Result<HistoryEntry
             if let Some(detailed) = ask_session(&get("session"), &get("folder"), Some(get("config").as_str()), account.as_deref(), model, &prompt) {
                 // Re-read: the file may have changed while Claude was writing.
                 let current = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                let block = format!("## {DETAILED}\n\n{detailed}\n\n");
-                let updated = match current.find(&format!("## {CONVERSATION}")) {
-                    Some(i) => format!("{}{}{}", &current[..i], block, &current[i..]),
-                    None => format!("{current}\n{block}"),
-                };
-                std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
+                let updated = insert_detailed(&current, &detailed);
+                store::write_atomic(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
                 return Ok(entry_from(&path, &updated));
             }
         }
@@ -558,6 +684,15 @@ pub async fn history_set_important(req: ImportantRequest) -> Result<HistoryEntry
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The file with Claude's detailed summary as its own section, before the conversation.
+fn insert_detailed(current: &str, detailed: &str) -> String {
+    let block = format!("## {DETAILED}\n\n{}\n\n", demote_headings(detailed.trim()));
+    match find_heading(current, CONVERSATION) {
+        Some(i) => format!("{}{}{}", &current[..i], block, &current[i..]),
+        None => format!("{current}\n{block}"),
+    }
 }
 
 // ---- search across every context ---------------------------------------------------
@@ -580,8 +715,13 @@ fn snippet_around(text: &str, at: usize, len: usize) -> String {
 
 /// Case-insensitive search in every past chat of every context (name,
 /// summaries and conversation). At most `limit` results, newest first.
+/// Off the main thread, one file in memory at a time.
 #[tauri::command]
-pub fn history_search(query: String, limit: Option<usize>) -> Vec<SearchHit> {
+pub async fn history_search(query: String, limit: Option<usize>) -> Vec<SearchHit> {
+    blocking(move || search(&query, limit)).await.unwrap_or_default()
+}
+
+fn search(query: &str, limit: Option<usize>) -> Vec<SearchHit> {
     let q = query.trim().to_lowercase();
     let mut hits = Vec::new();
     if q.chars().count() < 2 {
@@ -590,7 +730,9 @@ pub fn history_search(query: String, limit: Option<usize>) -> Vec<SearchHit> {
     let Ok(contexts) = std::fs::read_dir(store::data_dir().join("contexts")) else { return hits };
     for ctx in contexts.flatten() {
         let dir = ctx.file_name().to_string_lossy().into_owned();
-        for (path, text) in list_files(&dir) {
+        for path in list_files(&dir) {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
             let body = text.splitn(3, "---\n").nth(2).unwrap_or(&text);
             let lower = body.to_lowercase();
             if let Some(i) = lower.find(&q) {
@@ -621,14 +763,22 @@ fn clip(s: &str, max: usize) -> String {
 /// the latest chat and of every important chat. Returns its path, passed to
 /// `claude --append-system-prompt-file`.
 #[tauri::command]
-pub fn context_prompt_file(context_dir: String) -> Result<String, String> {
-    let root = history_dir(&context_dir);
-    let mut files = list_files(&context_dir);
-    files.sort_by(|a, b| {
-        let sa = front_matter(&a.1).get("start").cloned().unwrap_or_default();
-        let sb = front_matter(&b.1).get("start").cloned().unwrap_or_default();
-        sb.cmp(&sa)
-    });
+pub async fn context_prompt_file(context_dir: String) -> Result<String, String> {
+    blocking(move || prompt_file(&context_dir)).await?
+}
+
+fn prompt_file(context_dir: &str) -> Result<String, String> {
+    let root = history_dir(context_dir);
+    // Front matter and summaries only: the conversations are never needed here.
+    let mut files: Vec<(PathBuf, String, FrontMatter)> = list_headers(context_dir)
+        .into_iter()
+        .map(|(p, t)| {
+            let fm = front_matter(&t);
+            (p, t, fm)
+        })
+        .collect();
+    let field = |fm: &FrontMatter, k: &str| fm.get(k).cloned().unwrap_or_default();
+    files.sort_by_key(|f| std::cmp::Reverse(field(&f.2, "start")));
 
     let mut text = format!(
         "# History of this context\n\n\
@@ -638,30 +788,20 @@ pub fn context_prompt_file(context_dir: String) -> Result<String, String> {
         root.display()
     );
 
-    let mut picked: Vec<(&PathBuf, &String, bool)> = Vec::new();
-    if let Some((p, t)) = files.first() {
-        picked.push((p, t, false));
-    }
-    for (p, t) in files.iter() {
-        if front_matter(t).get("important").map(String::as_str) == Some("true") && !picked.iter().any(|(q, _, _)| *q == p) {
-            picked.push((p, t, true));
-        }
-    }
-    // The latest chat is also flagged when it is important.
-    for item in picked.iter_mut() {
-        item.2 = front_matter(item.1).get("important").map(String::as_str) == Some("true");
-    }
+    // The latest chat, then every important one (the latest is flagged too when it is).
+    let important = |fm: &FrontMatter| fm.get("important").map(String::as_str) == Some("true");
+    let picked: Vec<&(PathBuf, String, FrontMatter)> =
+        files.iter().enumerate().filter(|(i, f)| *i == 0 || important(&f.2)).map(|(_, f)| f).collect();
 
     let per_item = if picked.is_empty() { PROMPT_BUDGET } else { PROMPT_BUDGET / picked.len() };
-    for (i, (path, t, important)) in picked.iter().enumerate() {
-        let fm = front_matter(t);
-        let get = |k: &str| fm.get(k).cloned().unwrap_or_default();
-        let label = match (i == 0, *important) {
+    for (i, (path, t, fm)) in picked.iter().enumerate() {
+        let is_important = important(fm);
+        let label = match (i == 0, is_important) {
             (true, true) => "Latest chat · important",
             (true, false) => "Latest chat",
             _ => "Important chat",
         };
-        let body = if *important {
+        let body = if is_important {
             section(t, DETAILED).or_else(|| section(t, SUMMARY))
         } else {
             section(t, SUMMARY)
@@ -669,17 +809,15 @@ pub fn context_prompt_file(context_dir: String) -> Result<String, String> {
         .unwrap_or("(summary not available)");
         text.push_str(&format!(
             "\n## {label}: {} ({})\nFile: {}\n\n{}\n",
-            get("name"),
-            fmt_time(&get("start"), "%Y-%m-%d %H:%M"),
+            one_line(&field(fm, "name")),
+            fmt_time(&field(fm, "start"), "%Y-%m-%d %H:%M"),
             path.display(),
             clip(body, per_item)
         ));
     }
 
-    let dir = context_root(&context_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join("prompt.md");
-    std::fs::write(&out, text).map_err(|e| e.to_string())?;
+    let out = context_root(context_dir).join("prompt.md");
+    store::write_atomic(&out, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -726,5 +864,30 @@ mod tests {
         assert_eq!(front_matter(&added)["important"], "true");
         assert_eq!(section(doc, SUMMARY), Some("short"));
         assert_eq!(section(doc, DETAILED), None);
+    }
+
+    #[test]
+    fn sections_survive_headings_in_summaries_and_chats() {
+        // An older file: Claude's "## Goals" inside the summary, the heading text in the chat.
+        let doc = "---\nname: \"x\"\n---\n\n# x\n\n## Summary\n\nshort\n## Goals\n- a\n\n## Conversation\n\nsee ## Detailed summary\n## Detailed summary\nfake\n";
+        assert_eq!(section(doc, SUMMARY), Some("short\n## Goals\n- a"));
+        assert_eq!(section(doc, DETAILED), None);
+        let with = insert_detailed(doc, "# Plan\n## Summary\nreal\n```\n# comment\n```");
+        assert_eq!(section(&with, DETAILED), Some("### Plan\n#### Summary\nreal\n```\n# comment\n```"));
+        assert!(with.contains("## Detailed summary\n\n### Plan") && with.ends_with("## Detailed summary\nfake\n"));
+        assert_eq!(one_line("a\r\nb\nc"), "a b c");
+    }
+
+    #[test]
+    fn transcripts_with_invalid_utf8_are_read() {
+        let p = std::env::temp_dir().join(format!("gc-hist-utf8-{}.jsonl", std::process::id()));
+        let mut raw = br#"{"type":"user","timestamp":"t","message":{"content":"caf"#.to_vec();
+        raw.extend_from_slice(b"\xff\"}}\n");
+        raw.extend_from_slice(br#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"text","text":"ok"}]}}"#);
+        std::fs::write(&p, raw).unwrap();
+        let m = read_transcript(&p).unwrap();
+        assert_eq!(m.len(), 2);
+        assert!(m[0].parts[0].starts_with("caf"));
+        let _ = std::fs::remove_file(&p);
     }
 }

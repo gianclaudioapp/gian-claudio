@@ -10,16 +10,17 @@
 //! - `prompt.md`  the extra system prompt given to Claude in the sandbox
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
 use crate::store;
 
-/// Run git in `dir`; stdout on success, stderr as the error.
+/// Run git in `dir`; stdout on success, stderr as the error. Paths come out as they
+/// are (no octal quoting of non-ASCII names) and git never waits on a prompt.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
+    cmd.arg("-C").arg(dir).args(["-c", "core.quotepath=false"]).args(args).stdin(Stdio::null());
     store::no_window(&mut cmd);
     let out = cmd.output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
@@ -27,6 +28,34 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+}
+
+/// The entries of a `-z` git listing (NUL-separated, never quoted).
+fn nul_list(s: &str) -> impl Iterator<Item = &str> {
+    s.split('\0').filter(|p| !p.is_empty())
+}
+
+/// `(status, path)` pairs of `git diff -z --name-status --no-renames`: status and
+/// path are separate NUL-terminated fields.
+fn name_status(s: &str) -> Vec<(&str, &str)> {
+    let mut fields = nul_list(s);
+    std::iter::from_fn(|| Some((fields.next()?, fields.next()?))).collect()
+}
+
+/// The sandbox's own bookkeeping commits: never signed, never run through the repo's
+/// hooks, under the app's name (not the user's).
+const SANDBOX_COMMIT: &[&str] = &[
+    "-c", "user.name=Gian Claudio", "-c", "user.email=sandbox@gianclaudio.local", "-c", "commit.gpgsign=false",
+    "commit", "-q", "--no-verify",
+];
+
+fn sandbox_commit(root: &Path, message: &str, allow_empty: bool) -> Result<(), String> {
+    let mut args = SANDBOX_COMMIT.to_vec();
+    if allow_empty {
+        args.push("--allow-empty");
+    }
+    args.extend(["-m", message]);
+    git(root, &args).map(|_| ())
 }
 
 fn git_available() -> bool {
@@ -64,24 +93,37 @@ fn project_kind(root: &Path) -> Option<&'static str> {
     }
 }
 
-const ALWAYS_REGEN: &[&str] = &[".cache", ".git", "Thumbs.db", ".DS_Store"];
+/// Folders regenerated wherever they are, and OS clutter files.
+const ALWAYS_REGEN: &[&str] = &[".cache", ".git"];
+const CLUTTER_FILES: &[&str] = &["Thumbs.db", ".DS_Store"];
 
-fn regen_names(kind: Option<&str>) -> &'static [&'static str] {
+/// The project's regenerated folders: dependencies and caches (their names never
+/// mean anything else, so at any depth), and build output (names like `build` or
+/// `bin` can be real source folders, so only at the project's root or at the root
+/// of a sub-project of the same kind, e.g. `packages/app/dist`).
+fn regen_names(kind: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
     match kind {
-        Some("node") => &["node_modules", "dist", "build", ".next", ".nuxt", ".vite", ".turbo", ".parcel-cache", "coverage", ".svelte-kit"],
-        Some("rust") => &["target"],
-        Some("python") => &[".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "dist", "build"],
-        Some("dotnet") => &["bin", "obj", ".vs"],
-        Some("java") => &["target", "build", ".gradle"],
-        Some("php") => &["vendor"],
-        _ => &[],
+        Some("node") => (&["node_modules", ".next", ".nuxt", ".vite", ".turbo", ".parcel-cache", ".svelte-kit"], &["dist", "build", "coverage"]),
+        Some("rust") => (&[], &["target"]),
+        Some("python") => (&[".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"], &["dist", "build"]),
+        Some("dotnet") => (&[".vs"], &["bin", "obj"]),
+        Some("java") => (&[".gradle"], &["target", "build"]),
+        Some("php") => (&["vendor"], &[]),
+        _ => (&[], &[]),
     }
 }
 
-/// Whether a path (relative, `/`-separated) is a regenerated folder or lies inside one.
-fn is_regen(rel: &str, kind: Option<&str>) -> bool {
-    rel.split('/').filter(|s| !s.is_empty()).any(|seg| {
-        ALWAYS_REGEN.contains(&seg) || regen_names(kind).contains(&seg) || seg.ends_with(".log")
+/// Whether a path (relative to `root`, `/`-separated) is a regenerated folder or
+/// file, or lies inside one.
+fn is_regen(root: &Path, rel: &str, kind: Option<&str>) -> bool {
+    let (deps, outputs) = regen_names(kind);
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    segs.iter().enumerate().any(|(i, seg)| {
+        ALWAYS_REGEN.contains(seg)
+            || CLUTTER_FILES.contains(seg)
+            || deps.contains(seg)
+            || seg.ends_with(".log")
+            || (outputs.contains(seg) && (i == 0 || project_kind(&root.join(segs[..i].join("/"))) == kind))
     })
 }
 
@@ -168,7 +210,7 @@ fn scan(dir: &Path) -> Result<SandboxScan, String> {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let is_dir = e.path().is_dir();
-                is_regen(&name, kind).then(|| IgnoredEntry {
+                is_regen(dir, &name, kind).then(|| IgnoredEntry {
                     path: if is_dir { format!("{name}/") } else { name },
                     is_dir,
                     size: size_of(&e.path()),
@@ -181,15 +223,13 @@ fn scan(dir: &Path) -> Result<SandboxScan, String> {
         return Ok(SandboxScan { git: false, git_installed, changes: 0, project: kind, ignored, untrusted });
     };
     let kind = project_kind(dir).or_else(|| project_kind(&top));
-    let changes = git(&top, &["status", "--porcelain"]).map(|s| s.lines().filter(|l| !l.is_empty()).count()).unwrap_or(0);
-    let list = git(&top, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]).unwrap_or_default();
-    let mut ignored: Vec<IgnoredEntry> = list
-        .lines()
-        .filter(|l| !l.is_empty())
+    let changes = git(&top, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]).map(|s| nul_list(&s).count()).unwrap_or(0);
+    let list = git(&top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]).unwrap_or_default();
+    let mut ignored: Vec<IgnoredEntry> = nul_list(&list)
         .take(300)
         .map(|rel| {
             let is_dir = rel.ends_with('/');
-            let regen = is_regen(rel, kind);
+            let regen = is_regen(&top, rel, kind);
             let size = if regen && is_dir { None } else { size_of(&top.join(rel)) };
             let preselected = !regen && !is_dir && size.is_some_and(|s| s < 1_000_000);
             IgnoredEntry { path: rel.to_string(), is_dir, size, regen, preselected }
@@ -225,7 +265,7 @@ pub struct CreateRequest {
     context_dir: String,
     /// The sandbox id (also its folder name).
     id: String,
-    /// Move the uncommitted changes into the sandbox (git only).
+    /// Copy the uncommitted changes into the sandbox (git only); the original keeps them.
     carry: bool,
     /// Ignored files to copy (git) or regenerated folders to copy anyway (plain folder).
     copy: Vec<String>,
@@ -244,8 +284,12 @@ pub struct Created {
     kind: &'static str,
     /// Root of the original repo (git only).
     repo: Option<String>,
-    /// Commit the sandbox starts from: its changes are measured against it.
+    /// Commit the sandbox's changes are measured against (and applied from). With
+    /// carried changes it is a private commit holding them, so they don't count as
+    /// the sandbox's own work.
     base: Option<String>,
+    /// Commit of the original repo the sandbox started from: the parent of a branch.
+    start: Option<String>,
 }
 
 fn sandboxes_dir() -> PathBuf {
@@ -282,55 +326,76 @@ fn create_worktree(req: &CreateRequest, source: &Path, meta: &Path, root: &Path)
     let base = git(&top, &["rev-parse", "HEAD"]).map_err(|_| "The repository has no commits yet: make a first commit, then detach.".to_string())?;
     let root_s = root.to_string_lossy().into_owned();
     git(&top, &["worktree", "add", "--detach", &root_s, "HEAD"])?;
-
-    if req.carry && git(&top, &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty()) {
-        // Move the changes: stash them here (untracked files too), apply them in the
-        // sandbox, then drop the stash. If applying fails, they come back here.
-        git(&top, &["stash", "push", "--include-untracked", "-m", &format!("Gian Claudio sandbox {}", req.id)])?;
-        let sha = git(&top, &["rev-parse", "stash@{0}"])?;
-        match git(root, &["stash", "apply", &sha]) {
-            Ok(_) => drop_stash(&top, &sha),
-            Err(e) => {
-                let _ = git(&top, &["stash", "apply", &sha]).map(|_| drop_stash(&top, &sha));
-                let _ = git(&top, &["worktree", "remove", "--force", &root_s]);
-                return Err(format!("Couldn't move the uncommitted changes into the sandbox: {e}"));
-            }
+    // The original folder is only read from here on: if anything fails, only the
+    // sandbox goes away.
+    let filled = fill_worktree(req, &top, root);
+    let sandbox_base = match filled {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = git(&top, &["worktree", "remove", "--force", &root_s]);
+            let _ = git(&top, &["worktree", "prune"]);
+            return Err(e);
         }
-    }
-    for rel in &req.copy {
-        let rel = rel.trim_end_matches('/');
-        copy_path(&top.join(rel), &root.join(rel), &|_| true)?;
-    }
+    };
     Ok(Created {
         work: root.join(prefix.trim_end_matches('/')).to_string_lossy().into_owned(),
         root: root_s,
         meta: meta.to_string_lossy().into_owned(),
         kind: "git",
         repo: Some(top.to_string_lossy().into_owned()),
-        base: Some(base),
+        base: Some(sandbox_base.unwrap_or_else(|| base.clone())),
+        start: Some(base),
     })
 }
 
-fn drop_stash(top: &Path, sha: &str) {
-    if let Ok(list) = git(top, &["stash", "list", "--format=%H"]) {
-        if let Some(i) = list.lines().position(|l| l == sha) {
-            let _ = git(top, &["stash", "drop", &format!("stash@{{{i}}}")]);
-        }
+/// Copy the picked ignored files and, if asked, the uncommitted changes into a new
+/// worktree. The carried changes are committed there (privately, on the detached
+/// HEAD), and that commit is returned: it becomes the sandbox's base.
+fn fill_worktree(req: &CreateRequest, top: &Path, root: &Path) -> Result<Option<String>, String> {
+    for rel in &req.copy {
+        let rel = rel.trim_end_matches('/');
+        copy_path(&top.join(rel), &root.join(rel), &|_| true)?;
     }
+    if !req.carry || carry_changes(top, root)? == 0 {
+        return Ok(None);
+    }
+    git(root, &["add", "-A"])?;
+    sandbox_commit(root, "Uncommitted changes carried from the original folder", true)?;
+    git(root, &["rev-parse", "HEAD"]).map(Some)
+}
+
+/// Copy the uncommitted changes of `top` (modified, new and deleted files) into the
+/// worktree `root`, leaving `top` as it is. Returns how many files were carried.
+fn carry_changes(top: &Path, root: &Path) -> Result<usize, String> {
+    let status = git(top, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?;
+    let mut n = 0;
+    for entry in nul_list(&status) {
+        // "XY path": two status letters, a space, the path (relative to the repo root).
+        let Some(rel) = entry.get(3..) else { continue };
+        let (from, to) = (top.join(rel), root.join(rel));
+        match std::fs::symlink_metadata(&from) {
+            Ok(m) if m.is_dir() => continue, // a submodule or nested repo
+            Ok(_) => copy_path(&from, &to, &|_| true)?,
+            Err(_) if to.exists() => std::fs::remove_file(&to).map_err(|e| format!("{}: {e}", to.display()))?,
+            Err(_) => continue,
+        }
+        n += 1;
+    }
+    Ok(n)
 }
 
 fn create_copy(req: &CreateRequest, source: &Path, meta: &Path, root: &Path) -> Result<Created, String> {
     let kind = project_kind(source);
     let keep: Vec<String> = req.copy.iter().map(|p| p.trim_end_matches('/').to_string()).collect();
-    copy_path(source, root, &|rel: &str| keep.iter().any(|k| rel == k || rel.starts_with(&format!("{k}/"))) || !is_regen(rel, kind))?;
+    copy_path(source, root, &|rel: &str| keep.iter().any(|k| rel == k || rel.starts_with(&format!("{k}/"))) || !is_regen(source, rel, kind))?;
     // A private repo with the starting point, so the changes can be listed like in a git sandbox.
     let mut base = None;
     if git_available() {
-        let exclude: String = ALWAYS_REGEN.iter().chain(regen_names(kind)).map(|n| format!("{n}/\n")).collect();
+        let exclude = git_exclude(kind);
         let ok = git(root, &["init", "-q"]).is_ok()
             && std::fs::write(root.join(".git").join("info").join("exclude"), exclude).is_ok()
             && git(root, &["add", "-A"]).is_ok()
-            && git(root, &["-c", "user.name=Gian Claudio", "-c", "user.email=sandbox@gianclaudio.local", "commit", "-q", "--no-verify", "--allow-empty", "-m", "Sandbox start"]).is_ok();
+            && sandbox_commit(root, "Sandbox start", true).is_ok();
         if ok {
             base = git(root, &["rev-parse", "HEAD"]).ok();
         }
@@ -341,8 +406,20 @@ fn create_copy(req: &CreateRequest, source: &Path, meta: &Path, root: &Path) -> 
         meta: meta.to_string_lossy().into_owned(),
         kind: "copy",
         repo: None,
+        start: base.clone(),
         base,
     })
+}
+
+/// `.git/info/exclude` of a copy's private repo: what the copy leaves out (see
+/// [`is_regen`]); build output only at the root, so a real `src/build/` counts.
+fn git_exclude(kind: Option<&str>) -> String {
+    let (deps, outputs) = regen_names(kind);
+    let mut out: String = ALWAYS_REGEN.iter().chain(deps).map(|n| format!("{n}/\n")).collect();
+    out.extend(outputs.iter().map(|n| format!("/{n}/\n")));
+    out.extend(CLUTTER_FILES.iter().map(|n| format!("{n}\n")));
+    out.push_str("*.log\n");
+    out
 }
 
 /// Copy a file or a folder; `keep` gets each path relative to `from` (`/`-separated).
@@ -381,9 +458,9 @@ fn copy_path(from: &Path, to: &Path, keep: &dyn Fn(&str) -> bool) -> Result<(), 
 pub async fn sandbox_remove(meta: String, root: String, repo: Option<String>, work: Option<String>, config_dir: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(dir) = work.and_then(|w| crate::pty::transcript_path(config_dir.as_deref(), &w, "x")).and_then(|p| p.parent().map(Path::to_path_buf)) {
-            // Only a folder named after a sandbox under the app's data folder.
+            // Only the folder of a chat that worked inside the app's sandboxes folder.
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if name.contains("-sandboxes-") && dir.is_dir() {
+            if is_sandbox_project(&name, &sandboxes_dir()) && dir.is_dir() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
@@ -394,14 +471,22 @@ pub async fn sandbox_remove(meta: String, root: String, repo: Option<String>, wo
             }
         }
         let meta = Path::new(&meta);
-        // Only ever delete inside the app's sandboxes folder.
-        if meta.starts_with(sandboxes_dir()) && meta.exists() {
+        // Only ever delete inside the app's sandboxes folder (never the folder itself).
+        if meta.exists() && store::strictly_inside(meta, &sandboxes_dir()) {
             std::fs::remove_dir_all(meta).map_err(|e| e.to_string())?;
         }
         Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Whether a Claude Code project folder name (see pty::transcript_path) is the one
+/// of a folder strictly inside `sandboxes`: it starts with the encoded sandboxes
+/// path followed by more of a path.
+fn is_sandbox_project(name: &str, sandboxes: &Path) -> bool {
+    let prefix = crate::pty::encode_project(&sandboxes.to_string_lossy());
+    name.len() > prefix.len() + 1 && name.starts_with(&prefix) && name[prefix.len()..].starts_with('-')
 }
 
 // ---- what changed -----------------------------------------------------------------
@@ -431,18 +516,16 @@ pub async fn sandbox_changes(root: String, base: Option<String>) -> Result<Vec<F
 
 fn changes(root: &Path, base: &str) -> Result<Vec<FileChange>, String> {
     let mut out: Vec<FileChange> = Vec::new();
-    let status = git(root, &["diff", "--no-renames", "--name-status", base])?;
-    let numstat = git(root, &["diff", "--no-renames", "--numstat", base])?;
-    let counts: std::collections::HashMap<&str, (Option<u64>, Option<u64>)> = numstat
-        .lines()
+    let status = git(root, &["diff", "-z", "--no-renames", "--name-status", base])?;
+    let numstat = git(root, &["diff", "-z", "--no-renames", "--numstat", base])?;
+    let counts: std::collections::HashMap<&str, (Option<u64>, Option<u64>)> = nul_list(&numstat)
         .filter_map(|l| {
             let mut p = l.splitn(3, '\t');
             let (a, r, path) = (p.next()?, p.next()?, p.next()?);
             Some((path, (a.parse().ok(), r.parse().ok())))
         })
         .collect();
-    for l in status.lines() {
-        let Some((st, path)) = l.split_once('\t') else { continue };
+    for (st, path) in name_status(&status) {
         let status = match st.chars().next() {
             Some('A') => "A",
             Some('D') => "D",
@@ -452,7 +535,7 @@ fn changes(root: &Path, base: &str) -> Result<Vec<FileChange>, String> {
         out.push(FileChange { path: path.to_string(), status, added, removed });
     }
     // New files git doesn't track yet.
-    for path in git(root, &["ls-files", "--others", "--exclude-standard"])?.lines().filter(|l| !l.is_empty()) {
+    for path in nul_list(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?) {
         let lines = std::fs::read(root.join(path))
             .ok()
             .filter(|b| b.len() < 4_000_000 && !b.contains(&0))
@@ -473,7 +556,7 @@ pub async fn sandbox_diff(root: String, base: String, path: String) -> Result<St
         }
         // Untracked: show the whole file as added.
         let bytes = std::fs::read(root.join(&path)).map_err(|e| e.to_string())?;
-        if bytes.contains(&0) {
+        if bytes.len() > 4_000_000 || bytes.contains(&0) {
             return Ok(String::new());
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -540,7 +623,7 @@ pub async fn sandbox_summary(req: SummaryRequest) -> Result<Option<SandboxSummar
         let Some(text) = text else { return Ok(None) };
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let summary = SandboxSummary { text, at, base: req.base.clone() };
-        let _ = std::fs::write(summary_path(&req.meta), serde_json::to_string(&summary).unwrap_or_default());
+        let _ = write_whole(&summary_path(&req.meta), Some(serde_json::to_string(&summary).unwrap_or_default().as_bytes()));
         Ok(Some(summary))
     })
     .await
@@ -607,60 +690,97 @@ fn apply(req: &ApplyRequest) -> Result<Applied, String> {
     let root = Path::new(&req.root);
     let target = Path::new(&req.target);
     git(root, &["add", "-A"])?;
-    let list = git(root, &["diff", "--cached", "--name-status", "--no-renames", &req.base])?;
-    if list.trim().is_empty() {
+    let list = git(root, &["diff", "--cached", "-z", "--name-status", "--no-renames", &req.base])?;
+    let entries = name_status(&list);
+    if entries.is_empty() {
         return Ok(Applied { base: req.base.clone(), conflicts: Vec::new() });
     }
+    // 1. Work out every file's new content without touching the original: a file
+    //    that can't be read or merged stops here, with nothing changed yet.
     let tmp = Path::new(&req.meta).join("merge");
-    let write = |p: &Path, data: Option<&[u8]>| -> Result<(), String> {
-        match data {
-            Some(d) => {
-                if let Some(dir) = p.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(p, d).map_err(|e| format!("{}: {e}", p.display()))
-            }
-            None if p.exists() => std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display())),
-            None => Ok(()),
-        }
-    };
+    let planned = plan_apply(root, target, &req.base, &tmp, &entries);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (writes, conflicts) = planned?;
+
+    // 2. Write them, each one whole or not at all.
+    for (dest, data) in &writes {
+        write_whole(dest, data.as_deref())?;
+    }
+
+    // Start the sandbox's changes over from here.
+    sandbox_commit(root, "Applied to the original folder", false)?;
+    let base = git(root, &["rev-parse", "HEAD"])?;
+    Ok(Applied { base, conflicts })
+}
+
+/// What applying would write (None = delete) and which files clash, from the
+/// sandbox's changes (`entries`, relative to `root`) since `base`.
+#[allow(clippy::type_complexity)]
+fn plan_apply(root: &Path, target: &Path, base_rev: &str, tmp: &Path, entries: &[(&str, &str)]) -> Result<(Vec<(PathBuf, Option<Vec<u8>>)>, Vec<String>), String> {
+    let mut writes = Vec::new();
     let mut conflicts = Vec::new();
-    for line in list.lines() {
-        let Some((st, path)) = line.split_once('\t') else { continue };
-        let theirs = if st.starts_with('D') { None } else { Some(std::fs::read(root.join(path)).map_err(|e| e.to_string())?) };
-        let base = if st.starts_with('A') { None } else { git_bytes(root, &["cat-file", "--filters", &format!("{}:{path}", req.base)]) };
+    for &(st, path) in entries {
+        let theirs = if st.starts_with('D') { None } else { Some(std::fs::read(root.join(path)).map_err(|e| format!("{path}: {e}"))?) };
+        let base = if st.starts_with('A') { None } else { git_bytes(root, &["cat-file", "--filters", &format!("{base_rev}:{path}")]) };
         let dest = target.join(path);
         let ours = std::fs::read(&dest).ok();
-        if ours == base {
-            write(&dest, theirs.as_deref())?;
-        } else if ours == theirs {
+        if same(&ours, &base) {
+            if ours.is_some() || theirs.is_some() {
+                writes.push((dest, theirs));
+            }
+        } else if same(&ours, &theirs) {
             continue;
         } else if let (Some(o), Some(b), Some(t)) = (&ours, &base, &theirs) {
             if [o, b, t].iter().all(|d| !d.contains(&0)) {
-                let (merged, clash) = merge_text(&tmp, o, b, t)?;
-                write(&dest, Some(&merged))?;
+                let (merged, clash) = merge_text(tmp, o, b, t).map_err(|e| format!("{path}: {e}"))?;
+                writes.push((dest, Some(merged)));
                 if clash {
                     conflicts.push(path.to_string());
                 }
                 continue;
             }
             // Binary on both sides: keep the original's, put the sandbox's next to it.
-            write(Path::new(&format!("{}.sandbox", dest.display())), Some(t))?;
+            writes.push((PathBuf::from(format!("{}.sandbox", dest.display())), theirs));
             conflicts.push(path.to_string());
         } else {
             // Added on both sides, or deleted on one side and changed on the other.
-            if let Some(t) = &theirs {
-                write(Path::new(&format!("{}.sandbox", dest.display())), Some(t))?;
+            if theirs.is_some() {
+                writes.push((PathBuf::from(format!("{}.sandbox", dest.display())), theirs));
             }
             conflicts.push(path.to_string());
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
+    Ok((writes, conflicts))
+}
 
-    // Start the sandbox's changes over from here.
-    git(root, &["-c", "user.name=Gian Claudio", "-c", "user.email=sandbox@gianclaudio.local", "commit", "-q", "--no-verify", "-m", "Applied to the original folder"])?;
-    let base = git(root, &["rev-parse", "HEAD"])?;
-    Ok(Applied { base, conflicts })
+/// Same file content, ignoring line endings: git hands the base back with the
+/// repo's endings (CRLF with core.autocrlf), while the file on disk may have LF.
+fn same(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
+    let lf = |d: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(d.len());
+        for (i, &c) in d.iter().enumerate() {
+            if !(c == b'\r' && d.get(i + 1) == Some(&b'\n')) {
+                out.push(c);
+            }
+        }
+        out
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => a == b || lf(a) == lf(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Replace a file with `data` (written next to it, then renamed over it, so a crash
+/// never leaves half a file), or delete it when `data` is None.
+fn write_whole(p: &Path, data: Option<&[u8]>) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", p.display());
+    match data {
+        Some(data) => store::write_atomic(p, data).map_err(fail),
+        None if p.exists() => std::fs::remove_file(p).map_err(fail),
+        None => Ok(()),
+    }
 }
 
 // ---- branch and commit (git sandboxes) ------------------------------------------------
@@ -736,6 +856,9 @@ pub struct MessageRequest {
     config_dir: Option<String>,
     api_key_account: Option<String>,
     model: String,
+    /// "Italian" or "English"; None: the language of the recent commits.
+    #[serde(default)]
+    language: Option<String>,
 }
 
 /// A commit message proposed by Claude, in the style of the repo's recent commits.
@@ -752,7 +875,8 @@ pub async fn sandbox_commit_message(req: MessageRequest) -> Result<Option<String
         let prompt = format!(
             "Write the git commit message for the changes made in this chat. Reply with the message only: \
              a subject line of at most 72 characters, a blank line, then a short body. No quotes, no code fences. \
-             Match the language and style of the repository's recent subjects:\n{recent}\n\nThe changed files:\n{stat}"
+             {}:\n{recent}\n\nThe changed files:\n{stat}",
+            crate::gitops::language_rule(req.language.as_deref())
         );
         let text = crate::history::ask_session(&req.session_id, &req.cwd, req.config_dir.as_deref(), req.api_key_account.as_deref(), &req.model, &prompt);
         Ok(text.map(|t| t.trim().trim_matches('`').trim().to_string()))
@@ -772,9 +896,9 @@ pub struct BranchRequest {
     existing: Option<String>,
     branch: String,
     message: String,
-    author_name: String,
-    author_email: String,
-    sign: bool,
+    /// The sandbox's git settings (author, signing, SSH key).
+    #[serde(default)]
+    prefs: crate::gitops::GitPrefs,
     /// Remote to push to; None = no push.
     push: Option<String>,
     /// Open a pull request with gh, towards this branch.
@@ -822,24 +946,24 @@ fn branch(req: &BranchRequest) -> Result<BranchDone, String> {
     if git(repo, &["rev-parse", &format!("{parent}^{{tree}}")]).is_ok_and(|t| t == tree) {
         return Err("Nothing new to commit since the last time.".into());
     }
-    let msg_file = std::env::temp_dir().join(format!("gc-commit-{}.txt", std::process::id()));
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let msg_file = std::env::temp_dir().join(format!("gc-commit-{}-{stamp}.txt", std::process::id()));
     std::fs::write(&msg_file, req.message.trim()).map_err(|e| e.to_string())?;
-    let user_name = format!("user.name={}", req.author_name);
-    let user_email = format!("user.email={}", req.author_email);
-    let mut args = vec!["-c", &user_name, "-c", &user_email, "commit-tree", &tree, "-p", &parent, "-F"];
     let msg_path = msg_file.to_string_lossy().into_owned();
-    args.push(&msg_path);
-    if req.sign {
+    let mut args = vec!["commit-tree", &tree, "-p", &parent, "-F", &msg_path];
+    // commit-tree signs only when asked: as set for the sandbox, else as git's commit.gpgsign.
+    let sign = req.prefs.sign.unwrap_or_else(|| git_cfg(repo, "commit.gpgsign").is_some_and(|v| v == "true"));
+    if sign {
         args.push("-S");
     }
-    let commit = git(root, &args);
+    let commit = crate::gitops::git_with(root, &req.prefs, &args);
     let _ = std::fs::remove_file(&msg_file);
     let commit = commit?;
     git(repo, &["update-ref", &format!("refs/heads/{name}"), &commit])?;
 
     let mut done = BranchDone { branch: name.clone(), commit: commit.chars().take(7).collect(), pushed: false, pr_url: None, warning: None };
     if let Some(remote) = &req.push {
-        match git(repo, &["push", "-u", remote, &name]) {
+        match crate::gitops::git_remote(repo, &req.prefs, &["push", "-u", remote, &name]) {
             Ok(_) => done.pushed = true,
             Err(e) => {
                 done.warning = Some(format!("The branch was created, but the push failed: {e}"));
@@ -851,8 +975,10 @@ fn branch(req: &BranchRequest) -> Result<BranchDone, String> {
         let (subject, body) = req.message.trim().split_once('\n').unwrap_or((req.message.trim(), ""));
         let mut cmd = Command::new("gh");
         cmd.current_dir(repo).args(["pr", "create", "--head", &name, "--base", base, "--title", subject.trim(), "--body", body.trim()]);
+        cmd.stdin(Stdio::null());
         store::no_window(&mut cmd);
-        match cmd.output() {
+        // gh may wait on a sign-in that never comes: stopped after 2 minutes.
+        match crate::gitops::run_for(&mut cmd, std::time::Duration::from_secs(120)) {
             Ok(o) if o.status.success() => done.pr_url = String::from_utf8_lossy(&o.stdout).lines().rev().find(|l| l.starts_with("http")).map(String::from),
             Ok(o) => done.warning = Some(format!("Pushed, but the pull request failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
             Err(e) => done.warning = Some(format!("Pushed, but the pull request failed: {e}")),
@@ -902,34 +1028,59 @@ fn replace_path(line: &str, from: &str, to: &str) -> String {
 /// and every mention of the original folder pointing to the sandbox. Resuming
 /// it, Claude Code sees no change of folder, so Claude has nothing to point out.
 /// False when the parent's transcript isn't there (the app then forks instead).
+/// Off the main thread, line by line: a transcript can be hundreds of MB.
 #[tauri::command]
-pub fn sandbox_fork(config_dir: Option<String>, original: String, parent_session: String, work: String, session: String) -> Result<bool, String> {
+pub async fn sandbox_fork(config_dir: Option<String>, original: String, parent_session: String, work: String, session: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || fork(config_dir, &original, &parent_session, &work, &session))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn fork(config_dir: Option<String>, original: &str, parent_session: &str, work: &str, session: &str) -> Result<bool, String> {
+    use std::io::{BufRead, Write};
     let (Some(src), Some(dst)) = (
-        crate::pty::transcript_path(config_dir.as_deref(), &original, &parent_session),
-        crate::pty::transcript_path(config_dir.as_deref(), &work, &session),
+        crate::pty::transcript_path(config_dir.as_deref(), original, parent_session),
+        crate::pty::transcript_path(config_dir.as_deref(), work, session),
     ) else {
         return Ok(false);
     };
     if dst.exists() {
         return Ok(true);
     }
-    let Ok(raw) = std::fs::read_to_string(&src) else { return Ok(false) };
-    let pairs: Vec<(String, String)> = path_forms(&original).into_iter().zip(path_forms(&work)).collect();
-    let mut text = String::with_capacity(raw.len() + raw.len() / 8);
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let mut l = line.replace(&parent_session, &session);
+    let Ok(file) = std::fs::File::open(&src) else { return Ok(false) };
+    let pairs: Vec<(String, String)> = path_forms(original).into_iter().zip(path_forms(work)).collect();
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Written next to it and renamed at the end: Claude Code never finds half a transcript.
+    let tmp = dst.with_extension("jsonl.gc-tmp");
+    let fail = |e: std::io::Error| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).map_err(fail)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut l = line.replace(parent_session, session);
         for (from, to) in &pairs {
             l = replace_path(&l, from, to);
         }
         // Keep the line as it was if the rewrite broke it (it shouldn't).
-        let keep = if serde_json::from_str::<serde_json::Value>(&l).is_ok() { l } else { line.replace(&parent_session, &session) };
-        text.push_str(&keep);
-        text.push('\n');
+        let keep = if serde_json::from_str::<serde_json::Value>(&l).is_ok() { l } else { line.replace(parent_session, session) };
+        out.write_all(keep.as_bytes()).and_then(|_| out.write_all(b"\n")).map_err(fail)?;
     }
-    if let Some(dir) = dst.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&dst, text).map_err(|e| e.to_string())?;
+    out.into_inner().map_err(|e| fail(e.into_error()))?.sync_all().map_err(fail)?;
+    std::fs::rename(&tmp, &dst).map_err(fail)?;
     Ok(true)
 }
 
@@ -979,28 +1130,50 @@ mod tests {
             r#"{"sessionId":"aaa","cwd":"/c/DEV/proj","other":"C:\\DEV\\proj-old stays","fwd":"C:/DEV/proj/x"}"#,
         ];
         std::fs::write(&src, lines.join("\n")).unwrap();
-        assert!(sandbox_fork(Some(cfg_s.clone()), orig.into(), "aaa".into(), work.into(), "bbb".into()).unwrap());
+        assert!(fork(Some(cfg_s.clone()), orig, "aaa", work, "bbb").unwrap());
         let dst = crate::pty::transcript_path(Some(&cfg_s), work, "bbb").unwrap();
         let out = std::fs::read_to_string(dst).unwrap();
         assert!(!out.contains("\"aaa\"") && out.contains("\"bbb\""));
         assert!(out.contains(r"C:\\data\\sandboxes\\p\\1\\work\\src") && out.contains("/c/data/sandboxes/p/1/work"));
         assert!(out.contains(r"C:\\DEV\\proj-old stays") && out.contains("C:/data/sandboxes/p/1/work/x"));
-        assert!(!sandbox_fork(Some(cfg_s), orig.into(), "missing".into(), work.into(), "ccc".into()).unwrap());
+        assert!(!fork(Some(cfg_s), orig, "missing", work, "ccc").unwrap());
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]
     fn regen_folders_depend_on_the_project() {
-        assert!(is_regen("node_modules/", Some("node")));
-        assert!(is_regen("packages/app/node_modules/", Some("node")));
-        assert!(!is_regen(".env", Some("node")));
-        assert!(is_regen("target/", Some("rust")));
-        assert!(!is_regen("target/", Some("node")));
-        assert!(is_regen("debug.log", None));
+        let none = Path::new("");
+        assert!(is_regen(none, "node_modules/", Some("node")));
+        assert!(is_regen(none, "packages/app/node_modules/", Some("node")));
+        assert!(!is_regen(none, ".env", Some("node")));
+        assert!(is_regen(none, "target/", Some("rust")));
+        assert!(!is_regen(none, "target/", Some("node")));
+        assert!(is_regen(none, "debug.log", None));
+        assert!(is_regen(none, "docs/img/Thumbs.db", None));
+        // Build output only at a project's root: a real source folder named build stays.
+        assert!(is_regen(none, "dist/", Some("node")));
+        assert!(!is_regen(none, "src/build/x.ts", Some("node")));
+        let mono = tmp("mono");
+        std::fs::create_dir_all(mono.join("packages/app")).unwrap();
+        std::fs::write(mono.join("packages/app/package.json"), "{}").unwrap();
+        assert!(is_regen(&mono, "packages/app/dist/", Some("node")));
+        assert!(!is_regen(&mono, "packages/dist/", Some("node")));
+        let ex = git_exclude(Some("node"));
+        assert!(ex.contains("node_modules/\n") && ex.contains("/dist/\n") && ex.contains("\nThumbs.db\n"));
+        let _ = std::fs::remove_dir_all(&mono);
     }
 
     #[test]
-    fn git_sandbox_moves_changes_and_copies_picked_ignored_files() {
+    fn sandbox_project_folders_are_recognised() {
+        let sbx = Path::new(r"C:\Users\A B\AppData\Roaming\GianClaudio\sandboxes");
+        let work = r"C:\Users\A B\AppData\Roaming\GianClaudio\sandboxes\ctx\s1\work";
+        assert!(is_sandbox_project(&crate::pty::encode_project(work), sbx));
+        assert!(!is_sandbox_project(&crate::pty::encode_project(r"C:\DEV\my-sandboxes-app"), sbx));
+        assert!(!is_sandbox_project(&crate::pty::encode_project(&sbx.to_string_lossy()), sbx));
+    }
+
+    #[test]
+    fn git_sandbox_copies_changes_and_picked_ignored_files() {
         if !git_available() {
             return;
         }
@@ -1025,34 +1198,46 @@ mod tests {
         assert!(env.preselected && !env.regen);
         assert!(s.ignored.iter().find(|e| e.path == "node_modules/").unwrap().regen);
 
+        // A detach that fails halfway leaves the original as it was, and no worktree.
+        let bad = CreateRequest { source: repo.to_string_lossy().into(), context_dir: "ctx".into(), id: "s0".into(), carry: true, copy: vec!["missing.env".into()] };
+        assert!(create(&bad, &sbx).is_err());
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "two");
+        assert!(repo.join("new.txt").exists());
+        assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]).unwrap().matches("worktree ").count(), 1);
+
         let req = CreateRequest { source: repo.to_string_lossy().into(), context_dir: "ctx".into(), id: "s1".into(), carry: true, copy: vec![".env".into()] };
         let c = create(&req, &sbx).unwrap();
         let root = Path::new(&c.root);
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap().trim(), "two");
         assert!(root.join("new.txt").exists() && root.join(".env").exists());
         assert!(!root.join("node_modules").exists());
-        // The original is back to the last commit, its ignored files untouched.
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "one");
-        assert!(!repo.join("new.txt").exists() && repo.join(".env").exists());
+        // The changes were copied: the original keeps them, nothing was stashed.
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "two");
+        assert!(repo.join("new.txt").exists() && repo.join(".env").exists());
         assert_eq!(git(&repo, &["stash", "list"]).unwrap(), "");
+        assert_ne!(c.base, c.start, "the carried changes sit in a private base commit");
 
-        // The carried changes count as the sandbox's: a.txt modified, new.txt new.
+        // Only the sandbox's own work counts as its changes, accented names included.
+        assert!(changes(root, c.base.as_deref().unwrap()).unwrap().is_empty());
+        std::fs::write(root.join("a.txt"), "two\nthree\n").unwrap();
+        std::fs::write(root.join("città.txt"), "ciao\n").unwrap();
         std::fs::remove_file(root.join("package.json")).unwrap();
         let ch = changes(root, c.base.as_deref().unwrap()).unwrap();
         let st: Vec<(&str, &str)> = ch.iter().map(|f| (f.path.as_str(), f.status)).collect();
-        assert_eq!(st, [("a.txt", "M"), ("new.txt", "A"), ("package.json", "D")]);
-        assert_eq!((ch[0].added, ch[0].removed), (Some(1), Some(1)));
+        assert_eq!(st, [("a.txt", "M"), ("città.txt", "A"), ("package.json", "D")]);
+        assert_eq!((ch[0].added, ch[0].removed), (Some(1), Some(0)));
         assert_eq!(ch[1].added, Some(1));
 
-        // Apply: the changes land in the original, uncommitted; the sandbox starts over.
+        // Apply: the changes land in the original, uncommitted, on top of the carried
+        // ones (still there); the sandbox starts over.
         std::fs::write(root.join("package.json"), "{}").unwrap(); // undo the deletion above
         let a = apply(&ApplyRequest {
             root: c.root.clone(), base: c.base.clone().unwrap(), meta: c.meta.clone(),
             target: c.repo.clone().unwrap(),
         }).unwrap();
-        assert!(a.conflicts.is_empty());
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "two");
-        assert!(repo.join("new.txt").exists());
+        assert!(a.conflicts.is_empty(), "{:?}", a.conflicts);
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "two\nthree\n");
+        assert!(repo.join("new.txt").exists() && repo.join("città.txt").exists());
         assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]).unwrap(), "", "nothing staged in the original");
         assert!(changes(root, &a.base).unwrap().is_empty());
 
@@ -1071,14 +1256,15 @@ mod tests {
         // the original folder and the sandbox stay as they are.
         let before = std::fs::read_to_string(repo.join("a.txt")).unwrap();
         let req = |existing: Option<String>, msg: &str| BranchRequest {
-            root: c.root.clone(), repo: c.repo.clone().unwrap(), start: c.base.clone().unwrap(), existing,
-            branch: "feature/sandbox-test".into(), message: msg.into(), author_name: "Someone".into(),
-            author_email: "someone@example.com".into(), sign: false, push: None, pr_base: None,
+            root: c.root.clone(), repo: c.repo.clone().unwrap(), start: c.start.clone().unwrap(), existing,
+            branch: "feature/sandbox-test".into(), message: msg.into(),
+            prefs: crate::gitops::GitPrefs { author_name: "Someone".into(), author_email: "someone@example.com".into(), sign: Some(false), ..Default::default() },
+            push: None, pr_base: None,
         };
         let d = branch(&req(None, "Add things\n\nBody")).unwrap();
         assert_eq!(git(&repo, &["show", "-s", "--format=%an|%s", "feature/sandbox-test"]).unwrap(), "Someone|Add things");
         assert_eq!(git(&repo, &["show", "feature/sandbox-test:a.txt"]).unwrap().trim(), "four");
-        assert_eq!(git(&repo, &["rev-parse", "feature/sandbox-test^"]).unwrap(), c.base.clone().unwrap());
+        assert_eq!(git(&repo, &["rev-parse", "feature/sandbox-test^"]).unwrap(), c.start.clone().unwrap());
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), before);
         assert_eq!(git(&repo, &["config", "--local", "--get", "user.name"]).ok(), None, "no config written");
         assert!(branch(&req(None, "again")).is_err(), "the name is taken");

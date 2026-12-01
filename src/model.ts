@@ -47,7 +47,35 @@ export interface SandboxInfo {
   branch?: string;
   /** Session it was forked from: used until the forked chat exists. */
   forkFrom: string;
+  /** Its own git settings: copied from the repo's when it was detached, then separate. */
+  gitPrefs?: GitPrefs;
 }
+
+/**
+ * Git settings of a repo (or of a sandbox) kept by the app and passed to the git
+ * commands it runs; git's own configuration never changes. Empty / null = as git.
+ */
+export interface GitPrefs {
+  authorName: string;
+  authorEmail: string;
+  /** null: as git's commit.gpgsign. */
+  sign: boolean | null;
+  /** Private key for SSH remotes; null: ssh's own choice. */
+  sshKey: string | null;
+  /** Remote for push and fetch without an upstream; null: origin, else the first. */
+  remote: string | null;
+  /** Language of the commit message Claude proposes; "recent": as the recent commits. */
+  commitLang: "recent" | "it" | "en";
+}
+
+export const GIT_PREFS_DEFAULT: GitPrefs = { authorName: "", authorEmail: "", sign: null, sshKey: null, remote: null, commitLang: "recent" };
+
+/** Key of a repo's settings: its root, case and slashes aside (Windows paths). */
+export const repoKey = (root: string) => root.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+
+/** The language to ask Claude for, from the settings; null: as the recent commits. */
+export const commitLanguage = (p: GitPrefs | null | undefined): string | null =>
+  p?.commitLang === "it" ? "Italian" : p?.commitLang === "en" ? "English" : null;
 
 export interface Context {
   id: string;
@@ -133,6 +161,8 @@ export interface AppState {
   openTabs: string[];
   activeTab: string | null;
   settings: Settings;
+  /** Git settings per repo (by `repoKey` of its root). */
+  gitPrefs: Record<string, GitPrefs>;
 }
 
 export interface HistoryEntry {
@@ -162,6 +192,7 @@ export function seedState(): AppState {
     openTabs: [],
     activeTab: null,
     settings: defaultSettings(),
+    gitPrefs: {},
   };
 }
 
@@ -180,6 +211,7 @@ export function normalize(s: Partial<AppState>): AppState {
     openTabs: (s.openTabs ?? []).filter((t) => !t.startsWith("aux:") && !t.startsWith("read:")),
     activeTab: s.activeTab && !s.activeTab.startsWith("aux:") && !s.activeTab.startsWith("read:") ? s.activeTab : null,
     settings: migrateSettings({ ...base.settings, version: 1, ...(s.settings ?? {}) }),
+    gitPrefs: s.gitPrefs ?? {},
   };
 }
 

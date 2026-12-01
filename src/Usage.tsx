@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AccountLimits, ContextLine, LimitWindow, api } from "./api";
 import { Icon } from "./icons";
 import { Account, Context, accVars, workingDir } from "./model";
@@ -174,9 +174,14 @@ export function UsagePage({ account, contexts, limits }: Props) {
   const [rows, setRows] = useState<CtxRow[] | null>(null);
   const [days, setDays] = useState<{ key: string; total: number }[]>([]);
   const [hover, setHover] = useState<number | null>(null);
+  // The parent passes a new array on every render: reload only when the chats change.
+  const contextsRef = useRef(contexts);
+  contextsRef.current = contexts;
+  const chatsKey = contexts.map((c) => `${c.id}|${c.dirName}|${workingDir(c)}|${c.chat?.sessionId ?? ""}`).join("\n");
 
   useEffect(() => {
     let alive = true;
+    const contexts = contextsRef.current;
     (async () => {
       const now = new Date();
       const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -220,7 +225,7 @@ export function UsagePage({ account, contexts, limits }: Props) {
     return () => {
       alive = false;
     };
-  }, [account.id, account.configDir, contexts]);
+  }, [account.id, account.configDir, chatsKey]);
 
   const month = useMemo(() => sumModels((rows ?? []).map((r) => r.month)), [rows]);
   const monthTotal = Object.values(month).reduce((a, x) => addTokens(a, x), emptyTokens());

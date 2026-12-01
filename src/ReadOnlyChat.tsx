@@ -133,12 +133,17 @@ export function ReadOnlyChat({ entry, currentChatBusy, onResume, onToggleImporta
   }
 
   useEffect(() => {
+    let alive = true;
     setItems(null);
     setFallback(null);
+    // The chat's transcript, else the archived Markdown (also when reading fails).
+    const markdown = () => api.historyReadFile(entry.path).then((f) => alive && setFallback(f), () => alive && setFallback(""));
     api.transcriptRead(entry.configDir, entry.cwd, entry.sessionId).then((raw) => {
+      if (!alive) return;
       if (raw) setItems(parse(raw));
-      else api.historyReadFile(entry.path).then(setFallback).catch(() => setFallback(""));
-    });
+      else markdown();
+    }, () => alive && markdown());
+    return () => { alive = false; };
   }, [entry.path]);
 
   const day = new Date(entry.start).toLocaleDateString(locale(), { day: "numeric", month: "short" });

@@ -45,13 +45,31 @@ fn num(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
 
+/// The lines of a transcript, read as they come (it can be hundreds of MB); bytes
+/// that aren't UTF-8 are read lossily rather than ending the reading.
+fn lines(path: &std::path::Path) -> Option<impl Iterator<Item = String>> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut buf = Vec::new();
+    Some(std::iter::from_fn(move || {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(String::from_utf8_lossy(&buf).into_owned()),
+        }
+    }))
+}
+
 fn read_usage(r: &SessionRef, since: Option<&str>) -> SessionUsage {
     let mut out = SessionUsage { session_id: r.session_id.clone(), ..Default::default() };
     let Some(path) = pty::transcript_path(r.config_dir.as_deref(), &r.cwd, &r.session_id) else { return out };
-    let Ok(raw) = std::fs::read_to_string(path) else { return out };
     let mut seen = HashSet::new();
-    for line in raw.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+    for line in lines(&path).into_iter().flatten() {
+        // Cheap test first: only assistant entries with usage are parsed.
+        if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         if v["type"].as_str() != Some("assistant") {
             continue;
         }
@@ -69,10 +87,11 @@ fn read_usage(r: &SessionRef, since: Option<&str>) -> SessionUsage {
             continue;
         }
         let ts = v["timestamp"].as_str().unwrap_or("");
-        if let Some(s) = since {
-            if !ts.is_empty() && ts < s {
-                continue;
-            }
+        if let Some(s) = since
+            && !ts.is_empty()
+            && ts < s
+        {
+            continue;
         }
         let (input, output, read) = (num(&usage["input_tokens"]), num(&usage["output_tokens"]), num(&usage["cache_read_input_tokens"]));
         let cc = &usage["cache_creation"];
@@ -118,9 +137,12 @@ pub async fn usage_sessions(items: Vec<SessionRef>, since: Option<String>) -> Ve
 /// context holds beyond this is the conversation itself.
 fn read_context_base(r: &SessionRef) -> Option<u64> {
     let path = pty::transcript_path(r.config_dir.as_deref(), &r.cwd, &r.session_id)?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    raw.lines().find_map(|line| {
-        let v = serde_json::from_str::<Value>(line).ok()?;
+    // Stops at the first answer: the rest of the file is never read.
+    lines(&path)?.find_map(|line| {
+        if !line.contains("\"usage\"") {
+            return None;
+        }
+        let v = serde_json::from_str::<Value>(&line).ok()?;
         if v["type"].as_str() != Some("assistant") || v["isSidechain"].as_bool() == Some(true) {
             return None;
         }

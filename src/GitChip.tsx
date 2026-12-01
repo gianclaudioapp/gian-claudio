@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./icons";
 import { t, tn } from "./i18n";
-import { api, type BranchEntry, type GitInfo, type RepoFile, type RepoStatus, type StashEntry } from "./api";
-import { slug, timeAgo } from "./model";
+import { api, type BranchEntry, type GitDefaults, type RepoFile, type RepoStatus, type StashEntry } from "./api";
+import { commitLanguage, repoKey, slug, timeAgo, type GitPrefs } from "./model";
 import { TYPES } from "./BranchDialog";
+import { GitSettingsForm, explainRemote } from "./GitSettings";
+import { useEscape } from "./escape";
+import { keepInside } from "./ui";
 
 interface Props {
   status: RepoStatus;
@@ -13,9 +16,12 @@ interface Props {
   onRefresh: () => void;
   /** Claude is working in this chat: actions that change the files wait for it. */
   working: boolean;
-  /** Asks Claude for a commit message for these paths (absent when summaries are off). */
-  proposeMessage?: (paths: string[]) => Promise<string | null>;
+  /** Asks Claude for a commit message for these paths, in a language (null: as the recent commits); absent when summaries are off. */
+  proposeMessage?: (paths: string[], language: string | null) => Promise<string | null>;
   stash?: StashHooks;
+  /** The app's git settings of each repo, by `repoKey` of its root. */
+  prefs: Record<string, GitPrefs>;
+  onSavePrefs: (key: string, p: GitPrefs) => void;
 }
 
 /**
@@ -25,19 +31,12 @@ interface Props {
 function usePopup(onEscape?: { current: () => boolean }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  useEscape(() => { if (!onEscape?.current()) setOpen(false); }, open);
   useEffect(() => {
     if (!open) return;
     const outside = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (!onEscape?.current()) setOpen(false);
-    };
     window.addEventListener("mousedown", outside);
-    window.addEventListener("keydown", key);
-    return () => {
-      window.removeEventListener("mousedown", outside);
-      window.removeEventListener("keydown", key);
-    };
+    return () => window.removeEventListener("mousedown", outside);
   }, [open]);
   return { open, setOpen, ref };
 }
@@ -89,7 +88,7 @@ export function GitUntrustedChip({ path, onTrusted }: { path: string; onTrusted:
   );
 }
 
-type View = "status" | "commit" | "stash" | "branch";
+type View = "status" | "commit" | "stash" | "branch" | "settings";
 type Sync = "fetch" | "pull" | "push";
 /** The outcome of the last action, shown in the popup's footer. */
 type Result = { ok: boolean; text: string; details?: string };
@@ -99,6 +98,7 @@ function explain(err: string): string | null {
   if (/would be overwritten/i.test(err)) return t("Your uncommitted changes would be lost: commit or stash them first.");
   if (/not possible to fast-forward|diverg/i.test(err)) return t("The local and remote branches have diverged: sort it out from the terminal (rebase or merge).");
   if (/\[rejected\]|non-fast-forward|fetch first/i.test(err)) return t("The remote has commits you don't have: pull first.");
+  if (/publickey|public key authentication failed|host key verification|could not resolve hostname/i.test(err)) return `${explainRemote(err, null)} ${t("The SSH key is picked in the git settings (gear, bottom right).")}`;
   if (/authentication failed|could not read username|permission denied|403/i.test(err)) return t("The remote refused access: check your git credentials.");
   if (/no remote|no configured push destination|does not appear to be a git repository/i.test(err)) return t("The repository has no remote.");
   if (/conflict/i.test(err)) return t("There are conflicts: open the files marked by git and fix them.");
@@ -114,7 +114,7 @@ function failure(title: string, e: unknown): Result {
 const commitPaths = (files: RepoFile[]) => files.flatMap((f) => (f.orig ? [f.path, f.orig] : [f.path]));
 
 /** Branch and uncommitted changes of the working folder; the popup lists the files and runs git's everyday actions. */
-export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash }: Props) {
+export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash, prefs: allPrefs, onSavePrefs }: Props) {
   const [view, setView] = useState<View>("status");
   const escape = useRef<() => boolean>(() => false);
   escape.current = () => {
@@ -129,6 +129,11 @@ export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash
   // The commit being written survives closing the popup.
   const [draft, setDraft] = useState("");
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
+  // What git does on its own here, and the repo's root (the settings are kept by it).
+  const [defaults, setDefaults] = useState<GitDefaults | null>(null);
+  useEffect(() => { api.gitDefaults(dir).then(setDefaults, () => setDefaults(null)); }, [dir]);
+  const key = defaults ? repoKey(defaults.root) : null;
+  const prefs = key ? allPrefs[key] ?? null : null;
 
   const added = status.files.reduce((n, f) => n + (f.added ?? 0), 0);
   const removed = status.files.reduce((n, f) => n + (f.removed ?? 0), 0);
@@ -159,9 +164,9 @@ export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash
     setResult(null);
     const ahead = status.ahead;
     try {
-      if (kind === "fetch") await api.gitFetch(dir);
-      if (kind === "pull") await api.gitPull(dir);
-      if (kind === "push") await api.gitPush(dir);
+      if (kind === "fetch") await api.gitFetch(dir, prefs);
+      if (kind === "pull") await api.gitPull(dir, prefs);
+      if (kind === "push") await api.gitPush(dir, prefs);
       done({
         ok: true,
         text: kind === "fetch" ? t("Fetched from the remote.") : kind === "pull" ? t("Pulled.")
@@ -202,7 +207,7 @@ export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash
         )}
       </button>
       {open && (
-        <div className={`git-pop${view === "status" ? "" : " sub"}`} role="dialog" aria-label={t("Git status")}>
+        <div className={`git-pop${view === "status" ? "" : " sub"}`} ref={keepInside} role="dialog" aria-label={t("Git status")}>
           {view === "status" && (
             <>
               <div className="git-h">
@@ -253,15 +258,25 @@ export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash
                 ) : (
                   <span className="git-last">{status.lastSubject ? t("Last commit: «{s}» · {when}", { s: status.lastSubject, when: timeAgo(status.lastTime ? status.lastTime * 1000 : null) }) : t("No commits yet")}</span>
                 )}
+                <button className="git-gear" title={t("Git settings of this repo")} aria-label={t("Git settings of this repo")} disabled={!defaults} onClick={() => setView("settings")}>
+                  <Icon name="gear" size={15} />
+                </button>
               </div>
             </>
           )}
           {view === "commit" && (
             <CommitView head={head} status={status} dir={dir} draft={draft} setDraft={setDraft} excluded={excluded} setExcluded={setExcluded}
+              defaults={defaults} prefs={prefs} onSettings={() => setView("settings")}
               proposeMessage={proposeMessage} onDone={(r) => { setDraft(""); setExcluded(new Set()); done(r); }} onCancel={() => setView("status")} />
           )}
           {view === "stash" && <StashView head={head} status={status} dir={dir} hooks={stash} onChanged={onRefresh} onClose={() => setOpen(false)} />}
           {view === "branch" && <BranchView head={head} status={status} dir={dir} onDone={done} />}
+          {view === "settings" && defaults && key && (
+            <GitSettingsForm dir={dir} prefs={prefs}
+              head={head("gear", <>{t("Git settings")} <i>· {defaults.root.split("\\").pop()}</i></>)}
+              onSave={(p) => { onSavePrefs(key, p); setResult({ ok: true, text: t("Git settings saved.") }); setView("status"); }}
+              onCancel={() => setView("status")} />
+          )}
         </div>
       )}
     </div>
@@ -297,36 +312,27 @@ type Head = (icon: IconName, title: React.ReactNode) => React.ReactNode;
 
 // ---- Commit --------------------------------------------------------------------------
 
-function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded, proposeMessage, onDone, onCancel }: {
+function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded, defaults, prefs, onSettings, proposeMessage, onDone, onCancel }: {
   head: Head; status: RepoStatus; dir: string;
   draft: string; setDraft: (s: string) => void;
   excluded: Set<string>; setExcluded: (s: Set<string>) => void;
-  proposeMessage?: (paths: string[]) => Promise<string | null>;
+  defaults: GitDefaults | null; prefs: GitPrefs | null; onSettings: () => void;
+  proposeMessage?: (paths: string[], language: string | null) => Promise<string | null>;
   onDone: (r: Result) => void;
   onCancel: () => void;
 }) {
-  const [info, setInfo] = useState<GitInfo | null>(null);
-  const [author, setAuthor] = useState({ name: "", email: "" });
-  const [sign, setSign] = useState(false);
-  const [cfgOpen, setCfgOpen] = useState(false);
-  const [filesShown, setFilesShown] = useState(true);
   const [writing, setWriting] = useState(false);
   const [busy, setBusy] = useState<"commit" | "push" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    api.sandboxGitInfo(dir, "HEAD").then((i) => {
-      setInfo(i);
-      setAuthor({ name: i.authorName, email: i.authorEmail });
-      setSign(i.sign);
-    }, (e) => setError(String(e)));
-  }, [dir]);
-
   const picked = status.files.filter((f) => !excluded.has(f.path));
   const all = picked.length === status.files.length;
-  const changedCfg = !!info && (author.name !== info.authorName || author.email !== info.authorEmail || sign !== info.sign);
-  const remote = info?.remotes.find((r) => r.name === "origin") ?? info?.remotes[0] ?? null;
-  const ready = picked.length > 0 && !!draft.trim() && !!author.name.trim() && !!author.email.trim() && !busy;
+  // Who the commit is by: the repo's settings in the app, else git's own.
+  const authorName = prefs?.authorName.trim() || defaults?.authorName || "";
+  const authorEmail = prefs?.authorEmail.trim() || defaults?.authorEmail || "";
+  const sign = prefs?.sign ?? defaults?.sign ?? false;
+  const hasRemote = !!defaults?.remotes.length;
+  const ready = picked.length > 0 && !!draft.trim() && !!authorName && !!authorEmail && !busy;
 
   function toggleFile(path: string) {
     const next = new Set(excluded);
@@ -337,7 +343,8 @@ function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded,
   async function propose() {
     if (!proposeMessage) return;
     setWriting(true);
-    const m = await proposeMessage(commitPaths(picked));
+    setError(null);
+    const m = await proposeMessage(commitPaths(picked), commitLanguage(prefs)).catch(() => null);
     setWriting(false);
     if (m) setDraft(m);
     else setError(t("Claude couldn't propose a message."));
@@ -348,7 +355,7 @@ function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded,
     setError(null);
     try {
       const res = await api.gitCommit({
-        dir, paths: commitPaths(picked), message: draft, authorName: author.name.trim(), authorEmail: author.email.trim(), sign, push,
+        dir, paths: commitPaths(picked), message: draft, prefs, push,
       });
       if (res.warning) onDone(failure(t("Committed {c}, but the push failed", { c: res.commit }), res.warning));
       else onDone({ ok: true, text: res.pushed ? t("Committed {c} and pushed.", { c: res.commit }) : t("Committed {c}.", { c: res.commit }) });
@@ -366,9 +373,8 @@ function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded,
         <input type="checkbox" className="git-cb" checked={all} ref={(el) => { if (el) el.indeterminate = !all && picked.length > 0; }}
           aria-label={t("All files")} onChange={() => setExcluded(all ? new Set(status.files.map((f) => f.path)) : new Set())} />
         <b>{t("Files in the commit")}</b>· {t("{n} of {m}", { n: picked.length, m: status.files.length })}
-        {cfgOpen && <button className="link-btn r" onClick={() => setFilesShown((v) => !v)}>{filesShown ? t("Hide") : t("Show")}</button>}
       </div>
-      {(!cfgOpen || filesShown) && (
+      {(
         <div className="git-rows pick">
           {status.files.map((f) => {
             const slash = f.path.lastIndexOf("/");
@@ -393,44 +399,20 @@ function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded,
             </button>
           )}
         </div>
-        <textarea id="git-msg" className="text area" rows={cfgOpen ? 2 : 4} value={draft} autoFocus
+        <textarea id="git-msg" className="text area" rows={4} value={draft} autoFocus
           placeholder={t("Subject, blank line, details")} onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && e.ctrlKey && ready) commit(false); }} />
-        {cfgOpen && (
-          <>
-            <div className="git-lbl"><span>{t("Git configuration")}</span></div>
-            <div className="git-cfg">
-              <div className="gr">
-                <span className="k">{t("Author")}</span>
-                <span className="v edit">
-                  <input className="text" value={author.name} placeholder={t("Name")} aria-label={t("Name")} onChange={(e) => setAuthor({ ...author, name: e.target.value })} />
-                  <input className="text" value={author.email} placeholder={t("Email")} aria-label={t("Email")} onChange={(e) => setAuthor({ ...author, email: e.target.value })} />
-                </span>
-                {info?.authorSource && <span className="src">{info.authorSource === "local" ? t("this repo") : info.authorSource === "global" ? t("global") : info.authorSource}</span>}
-              </div>
-              <div className="gr">
-                <span className="k">{t("Remote")}</span>
-                <span className="v mono">{remote ? `${remote.name} · ${remote.url}` : t("none")}</span>
-              </div>
-              <label className="gr">
-                <span className="k">{t("Sign the commit")}</span>
-                <span className="v"><input type="checkbox" checked={sign} onChange={(e) => setSign(e.target.checked)} />{t("GPG")}</span>
-              </label>
-            </div>
-            <span className="hint">{t("Read from git. Changes apply to this commit only: the repo's and the global configuration don't change.")}</span>
-          </>
-        )}
         {error && <p className="git-err">{error}</p>}
       </div>
       <div className="git-who">
-        {info ? tn("Author {name}", { name: <b>{author.name || t("not set")}</b> }) : t("Reading git's configuration…")}
-        {info && <> · {changedCfg ? t("for this commit only") : sign ? t("signed") : t("not signed")}</>}
-        <button className="link-btn" onClick={() => setCfgOpen((v) => !v)}>{cfgOpen ? t("Done") : t("Edit")}</button>
+        {defaults ? tn("Author {name}", { name: <b>{authorName || t("not set")}</b> }) : t("Reading git's configuration…")}
+        {defaults && <> · {sign ? t("signed") : t("not signed")}</>}
+        <button className="link-btn" onClick={onSettings}>{t("Settings")}</button>
       </div>
       <div className="git-acts">
         <button className="btn ghost" disabled={!!busy} onClick={onCancel}>{t("Cancel")}</button>
         <button className="btn" disabled={!ready} onClick={() => commit(false)}>{busy === "commit" ? t("Working…") : t("Commit")}</button>
-        {remote && (
+        {hasRemote && (
           <button className="btn pri" disabled={!ready} onClick={() => commit(true)}>
             <Icon name="arrowUp" size={14} />{busy === "push" ? t("Working…") : t("Commit and push")}
           </button>

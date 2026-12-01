@@ -21,7 +21,9 @@ export function HistoryPage({ ctx, account, historyRoot, version, onOpen, onTogg
   const [pending, setPending] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    api.historyList(ctx.dirName).then(setEntries);
+    let alive = true;
+    api.historyList(ctx.dirName).then((e) => alive && setEntries(e), () => alive && setEntries([]));
+    return () => { alive = false; };
   }, [ctx.dirName, version]);
 
   const groups = useMemo(() => {

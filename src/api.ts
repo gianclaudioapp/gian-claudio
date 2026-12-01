@@ -1,6 +1,6 @@
 // Typed wrappers around the Rust commands (src-tauri/src).
 import { invoke } from "@tauri-apps/api/core";
-import { AppState, HistoryEntry, normalize, seedState } from "./model";
+import { AppState, GitPrefs, HistoryEntry, normalize, seedState } from "./model";
 import type { SessionUsage } from "./pricing";
 
 export interface ContextLine {
@@ -32,11 +32,17 @@ export interface ShellInfo {
 
 export interface IgnoredEntry { path: string; isDir: boolean; size: number | null; regen: boolean; preselected: boolean }
 export interface SandboxScan { git: boolean; gitInstalled: boolean; changes: number; project: string | null; ignored: IgnoredEntry[]; untrusted: string | null }
-export interface SandboxCreated { work: string; root: string; meta: string; kind: "git" | "copy"; repo: string | null; base: string | null }
+export interface SandboxCreated { work: string; root: string; meta: string; kind: "git" | "copy"; repo: string | null; base: string | null; start: string | null }
 
 export interface GitInfo {
   authorName: string; authorEmail: string; authorSource: string | null;
   remotes: { name: string; url: string }[]; sign: boolean; currentBranch: string | null; gh: boolean; startShort: string;
+}
+export interface SshKey { path: string; name: string; kind: string; comment: string }
+/** What git does on its own for a repo, shown next to each of the app's git settings. */
+export interface GitDefaults {
+  root: string; authorName: string; authorEmail: string; authorSource: string | null; sign: boolean;
+  remotes: { name: string; url: string }[]; keys: SshKey[];
 }
 export interface BranchDone { branch: string; commit: string; pushed: boolean; prUrl: string | null; warning: string | null }
 /** What a chat's hooks last reported (see status.rs). */
@@ -83,23 +89,27 @@ export const api = {
   sandboxFork: (configDir: string | null, original: string, parentSession: string, work: string, session: string) =>
     invoke<boolean>("sandbox_fork", { configDir, original, parentSession, work, session }).catch(() => false),
   sandboxGitInfo: (repo: string, start: string) => invoke<GitInfo>("sandbox_git_info", { repo, start }),
-  sandboxCommitMessage: (req: { root: string; start: string; repo: string; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string }) =>
+  sandboxCommitMessage: (req: { root: string; start: string; repo: string; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null }) =>
     invoke<string | null>("sandbox_commit_message", { req }).catch(() => null),
   sandboxBranch: (req: {
     root: string; repo: string; start: string; existing: string | null; branch: string; message: string;
-    authorName: string; authorEmail: string; sign: boolean; push: string | null; prBase: string | null;
+    prefs: GitPrefs; push: string | null; prBase: string | null;
   }) => invoke<BranchDone>("sandbox_branch", { req }),
   sandboxChanges: (root: string, base: string | null) => invoke<FileChange[]>("sandbox_changes", { root, base }).catch(() => [] as FileChange[]),
   sandboxScan: (dir: string) => invoke<SandboxScan>("sandbox_scan", { dir }),
   gitTrust: (path: string) => invoke("sandbox_git_trust", { path }),
   // Git actions on a working folder (gitops.rs). They reject with git's message.
-  gitCommit: (req: { dir: string; paths: string[]; message: string; authorName: string; authorEmail: string; sign: boolean; push: boolean }) =>
-    invoke<CommitDone>("git_commit", { req }),
-  gitCommitMessage: (req: { dir: string; paths: string[]; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string }) =>
+  gitCommit: (req: { dir: string; paths: string[]; message: string; prefs: GitPrefs | null; push: boolean }) =>
+    invoke<CommitDone>("git_commit", { req: { ...req, prefs: req.prefs ?? undefined } }),
+  gitCommitMessage: (req: { dir: string; paths: string[]; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null }) =>
     invoke<string | null>("git_commit_message", { req }).catch(() => null),
-  gitPush: (dir: string) => invoke("git_push", { dir }),
-  gitPull: (dir: string) => invoke("git_pull", { dir }),
-  gitFetch: (dir: string) => invoke("git_fetch", { dir }),
+  gitPush: (dir: string, prefs: GitPrefs | null) => invoke("git_push", { dir, prefs }),
+  gitPull: (dir: string, prefs: GitPrefs | null) => invoke("git_pull", { dir, prefs }),
+  gitFetch: (dir: string, prefs: GitPrefs | null) => invoke("git_fetch", { dir, prefs }),
+  /** What git does on its own in the repo of `dir`, and the SSH keys in ~/.ssh. */
+  gitDefaults: (dir: string) => invoke<GitDefaults>("git_defaults", { dir }),
+  /** Try the remote with these settings: resolves with its number of branches, or rejects with git's message. */
+  gitTestRemote: (dir: string, prefs: GitPrefs) => invoke<number>("git_test_remote", { dir, prefs }),
   gitStashList: (dir: string) => invoke<StashEntry[]>("git_stash_list", { dir }),
   /** Resolves with the new stash's commit. */
   gitStashPush: (dir: string, message: string, untracked: boolean) => invoke<string>("git_stash_push", { dir, message, untracked }),

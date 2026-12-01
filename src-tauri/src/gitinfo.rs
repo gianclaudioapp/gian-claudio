@@ -49,8 +49,14 @@ const COUNT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Run git in `dir`; stdout on success, stderr as the error.
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    // Never prompt, never take locks that could get in the way of the user's git.
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir).args(args);
+    // Never prompt (no stdin to wait on), never take locks that could get in the way
+    // of the user's git; paths as they are (no octal quoting of non-ASCII names).
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotepath=false"])
+        .args(args);
     store::no_window(&mut cmd);
     let out = cmd.output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -111,12 +117,12 @@ fn read(dir: &Path) -> Result<GitInfo, String> {
             }
         }
     }
-    if info.head.is_some() {
-        if let Some(log) = git(dir, &["log", "-1", "--format=%s%x00%ct"]) {
-            let mut it = log.trim_end().splitn(2, '\0');
-            info.last_subject = it.next().map(str::to_string).filter(|s| !s.is_empty());
-            info.last_time = it.next().and_then(|s| s.parse().ok());
-        }
+    if info.head.is_some()
+        && let Some(log) = git(dir, &["log", "-1", "--format=%s%x00%ct"])
+    {
+        let mut it = log.trim_end().splitn(2, '\0');
+        info.last_subject = it.next().map(str::to_string).filter(|s| !s.is_empty());
+        info.last_time = it.next().and_then(|s| s.parse().ok());
     }
     Ok(info)
 }

@@ -2,8 +2,6 @@
 //! an image (e.g. a screenshot) is saved as a PNG under `paste\` and the chat
 //! receives its path, which Claude Code reads as an image.
 
-use std::borrow::Cow;
-
 use serde::Serialize;
 
 use crate::store;
@@ -30,11 +28,11 @@ pub async fn clipboard_read() -> Result<Pasted, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         let text = cb.get_text().ok().filter(|t| !t.is_empty());
-        if text.is_none() {
-            if let Ok(img) = cb.get_image() {
-                let path = save_png(img.width, img.height, &img.bytes)?;
-                return Ok(Pasted { text: None, image_path: Some(path) });
-            }
+        if text.is_none()
+            && let Ok(img) = cb.get_image()
+        {
+            let path = save_png(img.width, img.height, &img.bytes)?;
+            return Ok(Pasted { text: None, image_path: Some(path) });
         }
         Ok(Pasted { text, image_path: None })
     })
@@ -42,7 +40,7 @@ pub async fn clipboard_read() -> Result<Pasted, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn save_png(width: usize, height: usize, rgba: &Cow<'_, [u8]>) -> Result<String, String> {
+fn save_png(width: usize, height: usize, rgba: &[u8]) -> Result<String, String> {
     let dir = store::data_dir().join("paste");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     prune_old(&dir);

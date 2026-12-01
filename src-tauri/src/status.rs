@@ -23,11 +23,27 @@ fn status_dir() -> std::path::PathBuf {
     store::data_dir().join("status")
 }
 
+/// The states a hook reports.
+const STATES: [&str; 3] = ["working", "waiting", "idle"];
+
+/// Files of sessions the app never got to forget (it crashed or was killed) pile up
+/// in the status folder: at start, those untouched for a week go.
+pub fn prune_status_files() {
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let Ok(entries) = std::fs::read_dir(status_dir()) else { return };
+    for e in entries.flatten() {
+        let meta = e.metadata().ok().filter(|m| m.is_file());
+        if meta.and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Entry point of `--gc-hook <id> <state>`. Must stay fast and silent.
 pub fn hook_main(args: &[String]) {
     let (Some(id), Some(state)) = (args.first(), args.get(1)) else { return };
     let id = store::safe_name(id);
-    if !matches!(state.as_str(), "working" | "waiting" | "idle") {
+    if !STATES.contains(&state.as_str()) {
         return;
     }
     // Read the hook's JSON input (always, so Claude Code never blocks writing it).
@@ -61,17 +77,14 @@ pub fn hook_main(args: &[String]) {
         st.tool = None;
         st.detail = None;
     }
-    let _ = std::fs::write(path, serde_json::to_string(&st).unwrap_or_default());
+    // Hooks of one session may run at once: each replaces the file whole (see write_atomic).
+    let _ = store::write_atomic(&path, serde_json::to_string(&st).unwrap_or_default().as_bytes());
 }
 
 /// What a tool call is about, in a few words: the command, the file, the pattern.
 fn tool_detail(tool: &str, input: &serde_json::Value, cwd: &str) -> Option<String> {
     let s = |k: &str| input[k].as_str().map(str::to_string);
-    let rel = |p: String| {
-        let norm = |x: &str| x.replace('\\', "/").to_lowercase();
-        let (np, nc) = (norm(&p), norm(cwd).trim_end_matches('/').to_string());
-        if !nc.is_empty() && np.starts_with(&format!("{nc}/")) { p[nc.len() + 1..].to_string() } else { p }
-    };
+    let rel = |p: String| relative_to(&p, cwd).unwrap_or(p);
     let text = match tool {
         "Bash" | "PowerShell" => s("command"),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => s("file_path").or_else(|| s("notebook_path")).map(rel),
@@ -85,13 +98,37 @@ fn tool_detail(tool: &str, input: &serde_json::Value, cwd: &str) -> Option<Strin
     Some(if line.chars().count() > 140 { line.chars().take(140).collect::<String>() + "…" } else { line })
 }
 
-/// The status file: JSON, or the older "state ts".
+/// `p` relative to the folder `cwd` when it lies inside it, compared ignoring case
+/// and `\` / `/`. Char by char, so a name whose lowercase has another byte length
+/// can't make it cut the string in the wrong place.
+fn relative_to(p: &str, cwd: &str) -> Option<String> {
+    let cwd = cwd.trim_end_matches(['\\', '/']);
+    if cwd.is_empty() {
+        return None;
+    }
+    let norm = |c: char| if c == '\\' { '/' } else { c };
+    let mut chars = p.char_indices();
+    for c in cwd.chars() {
+        let (_, pc) = chars.next()?;
+        if !norm(pc).to_lowercase().eq(norm(c).to_lowercase()) {
+            return None;
+        }
+    }
+    let (i, sep) = chars.next()?;
+    matches!(sep, '\\' | '/').then(|| p[i + sep.len_utf8()..].to_string())
+}
+
+/// The status file: JSON, or the older "state ts". Only a known state counts, so
+/// a damaged file is never taken for one.
 fn parse_status(text: &str) -> Option<Status> {
     if let Ok(s) = serde_json::from_str::<Status>(text) {
-        return Some(s);
+        return STATES.contains(&s.state.as_str()).then_some(s);
     }
-    let (state, ts) = text.split_once(' ')?;
-    let ts = ts.trim().parse().unwrap_or(0);
+    let (state, ts) = text.trim().split_once(' ')?;
+    if !STATES.contains(&state) {
+        return None;
+    }
+    let ts = ts.trim().parse().ok()?;
     Some(Status { state: state.to_string(), ts, since: ts, tool: None, detail: None, message: None })
 }
 
@@ -119,14 +156,14 @@ pub fn statusline_main(args: &[String]) {
         "model": v["model"]["display_name"],
         "ts": ts,
     });
-    let _ = std::fs::write(dir.join(format!("{}.line.json", store::safe_name(pty))), line.to_string());
+    let _ = store::write_atomic(&dir.join(format!("{}.line.json", store::safe_name(pty))), line.to_string().as_bytes());
     let rl = &v["rate_limits"];
     if rl.is_object() {
         let window = |w: &serde_json::Value| {
             if w.is_object() { serde_json::json!({ "pct": w["used_percentage"], "resetsAt": w["resets_at"] }) } else { serde_json::Value::Null }
         };
         let limits = serde_json::json!({ "fiveHour": window(&rl["five_hour"]), "sevenDay": window(&rl["seven_day"]), "ts": ts });
-        let _ = std::fs::write(dir.join(format!("account-{}.limits.json", store::safe_name(account))), limits.to_string());
+        let _ = store::write_atomic(&dir.join(format!("account-{}.limits.json", store::safe_name(account))), limits.to_string().as_bytes());
     }
 }
 
@@ -154,7 +191,7 @@ pub fn status_settings_file(pty_id: String, account_id: String) -> Result<String
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(dir.join(&id)); // fresh session, no stale state
     let path = dir.join(format!("{id}.settings.json"));
-    std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap_or_default()).map_err(|e| e.to_string())?;
+    store::write_atomic(&path, serde_json::to_string_pretty(&settings).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -224,10 +261,10 @@ pub fn account_limits_read(ids: Vec<String>) -> HashMap<String, serde_json::Valu
 pub fn notify(app: AppHandle, title: String, body: String) {
     use tauri_plugin_notification::NotificationExt;
     let _ = app.notification().builder().title(title).body(body).show();
-    if let Some(w) = app.get_webview_window("main") {
-        if !w.is_focused().unwrap_or(false) {
-            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
-        }
+    if let Some(w) = app.get_webview_window("main")
+        && !w.is_focused().unwrap_or(false)
+    {
+        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
     }
 }
 
@@ -315,13 +352,14 @@ pub fn setup_shortcut(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
     app.handle().plugin(
         tauri_plugin_global_shortcut::Builder::new()
             .with_handler(move |app, sc, event| {
-                if sc == &shortcut && event.state() == ShortcutState::Pressed {
-                    if let Some(w) = app.get_webview_window("main") {
-                        if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
-                            let _ = w.hide();
-                        } else {
-                            show_main(app);
-                        }
+                if sc == &shortcut
+                    && event.state() == ShortcutState::Pressed
+                    && let Some(w) = app.get_webview_window("main")
+                {
+                    if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+                        let _ = w.hide();
+                    } else {
+                        show_main(app);
                     }
                 }
             })
@@ -344,6 +382,11 @@ mod tests {
         assert_eq!(tool_detail("Edit", &v(r#"{"file_path":"C:\\DEV\\site\\src\\App.tsx"}"#), cwd).as_deref(), Some(r"src\App.tsx"));
         assert_eq!(tool_detail("Grep", &v(r#"{"pattern":"todo"}"#), cwd).as_deref(), Some("todo"));
         assert_eq!(tool_detail("Unknown", &v("{}"), cwd), None);
+        // A lowercase with another byte length (İ) used to panic.
+        assert_eq!(relative_to("C:\\İİ\\a.txt", "c:\\i\u{307}x"), None);
+        assert_eq!(tool_detail("Read", &v(r#"{"file_path":"C:\\İİİİ\\a.txt"}"#), r"C:\x"), Some(r"C:\İİİİ\a.txt".into()));
+        assert_eq!(relative_to("C:\\Città\\src\\a.txt", "c:/CITTÀ/"), Some(r"src\a.txt".into()));
+        assert_eq!(relative_to("C:\\DEV\\sitex\\a", cwd), None);
     }
 
     #[test]
@@ -352,5 +395,9 @@ mod tests {
         assert_eq!((s.state.as_str(), s.ts, s.since), ("working", 1234, 1234));
         let j = parse_status(r#"{"state":"waiting","ts":5,"since":3,"tool":"Bash","detail":"ls","message":null}"#).unwrap();
         assert_eq!((j.since, j.detail.as_deref()), (3, Some("ls")));
+        // Damaged or torn files are not a state.
+        assert!(parse_status(r#"{"state":"waiting","ts":5,"since":3,"to"#).is_none());
+        assert!(parse_status(r#"{"state":"garbage","ts":5}"#).is_none());
+        assert!(parse_status("x y").is_none());
     }
 }

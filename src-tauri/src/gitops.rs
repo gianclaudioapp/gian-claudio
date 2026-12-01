@@ -1,7 +1,8 @@
 //! Git actions from the chip in the chat header, on the context's working
 //! folder: commit (only the files picked), push, pull, fetch, stash and
-//! branches. Author and signing are passed for one commit only (`git -c`), so
-//! neither the repo's configuration nor the global one changes. Git never
+//! branches. The repo's settings kept by the app (author, signing, SSH key,
+//! remote) are passed to each command (`git -c`, `GIT_SSH_COMMAND`), so neither
+//! the repo's configuration nor the global one changes. Git never
 //! prompts in a terminal (there is none): credentials come from the credential
 //! manager, which may open its own sign-in window, or fail with git's message.
 
@@ -12,8 +13,77 @@ use serde::{Deserialize, Serialize};
 
 use crate::store;
 
+/// Git settings of a repo (or of a sandbox) kept by the app, not by git: each
+/// field left empty means "as git would do".
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GitPrefs {
+    pub author_name: String,
+    pub author_email: String,
+    /// None: git's commit.gpgsign.
+    pub sign: Option<bool>,
+    /// Private key for SSH remotes; None: ssh's own choice.
+    pub ssh_key: Option<String>,
+    /// Remote for push and fetch without an upstream; None: origin, else the first one.
+    pub remote: Option<String>,
+}
+
+impl GitPrefs {
+    /// `-c` options for this command only.
+    fn config_args(&self) -> Vec<String> {
+        let mut out = vec![];
+        for (k, v) in [("user.name", &self.author_name), ("user.email", &self.author_email)] {
+            if !v.trim().is_empty() {
+                out.extend(["-c".to_string(), format!("{k}={}", v.trim())]);
+            }
+        }
+        if let Some(sign) = self.sign {
+            out.extend(["-c".to_string(), format!("commit.gpgsign={sign}")]);
+        }
+        out
+    }
+
+    /// The ssh command for the chosen key. Never waits on a prompt: a key with a
+    /// passphrase works through ssh-agent, or fails with ssh's message.
+    fn ssh_command(&self) -> Option<String> {
+        let key = self.ssh_key.as_deref().map(str::trim).filter(|k| !k.is_empty())?;
+        Some(format!(
+            "ssh -i \"{}\" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+            key.replace('\\', "/")
+        ))
+    }
+}
+
 /// Run git in `dir`; trimmed stdout on success, git's message as the error.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_with(dir, &GitPrefs::default(), args)
+}
+
+/// `git`, with the settings kept by the app for the repo.
+pub fn git_with(dir: &Path, prefs: &GitPrefs, args: &[&str]) -> Result<String, String> {
+    output_text(command(dir, prefs, args).output().map_err(|e| format!("git: {e}"))?)
+}
+
+/// How long a command that talks to a remote (push, pull, fetch) may take. Generous:
+/// the credential manager may be waiting on its sign-in window meanwhile.
+const REMOTE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// `git_with` for commands that talk to a remote: stopped after [`REMOTE_LIMIT`],
+/// so a network or a credential prompt that never answers can't hang forever.
+pub fn git_remote(dir: &Path, prefs: &GitPrefs, args: &[&str]) -> Result<String, String> {
+    output_text(run_for(&mut command(dir, prefs, args), REMOTE_LIMIT)?)
+}
+
+fn output_text(out: std::process::Output) -> Result<String, String> {
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { err })
+    }
+}
+
+fn command(dir: &Path, prefs: &GitPrefs, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     // No terminal to prompt in (stdin is closed, so git can't wait on it), but the
     // credential manager may show its own sign-in window: GIT_TERMINAL_PROMPT=0
@@ -23,15 +93,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     if std::env::var_os("GIT_ASKPASS").is_some_and(|v| v.is_empty()) {
         cmd.env_remove("GIT_ASKPASS");
     }
-    cmd.arg("-C").arg(dir).args(args);
-    store::no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { err })
+    if let Some(ssh) = prefs.ssh_command() {
+        cmd.env("GIT_SSH_COMMAND", ssh);
     }
+    cmd.arg("-C").arg(dir).args(prefs.config_args()).args(args);
+    store::no_window(&mut cmd);
+    cmd
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -42,13 +109,23 @@ fn has_upstream(dir: &Path) -> bool {
     git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok()
 }
 
-/// Push the current branch: to its upstream, or to the first remote (setting the upstream).
-fn push(dir: &Path) -> Result<(), String> {
-    if has_upstream(dir) {
-        return git(dir, &["push"]).map(drop);
+/// The remote to use: the one picked in the settings, else origin, else the first.
+fn pick_remote(dir: &Path, prefs: &GitPrefs) -> Result<String, String> {
+    let list = git(dir, &["remote"])?;
+    let names: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
+    if let Some(r) = prefs.remote.as_deref().filter(|r| names.contains(r)) {
+        return Ok(r.to_string());
     }
-    let remote = git(dir, &["remote"])?.lines().next().map(str::to_string).ok_or("The repository has no remote.")?;
-    git(dir, &["push", "-u", &remote, "HEAD"]).map(drop)
+    names.iter().find(|n| **n == "origin").or(names.first()).map(|n| n.to_string()).ok_or_else(|| "The repository has no remote.".into())
+}
+
+/// Push the current branch: to its upstream, or to the settings' remote (setting the upstream).
+fn push(dir: &Path, prefs: &GitPrefs) -> Result<(), String> {
+    if has_upstream(dir) {
+        return git_remote(dir, prefs, &["push"]).map(drop);
+    }
+    let remote = pick_remote(dir, prefs)?;
+    git_remote(dir, prefs, &["push", "-u", &remote, "HEAD"]).map(drop)
 }
 
 // ---- commit -------------------------------------------------------------------------
@@ -60,9 +137,8 @@ pub struct CommitRequest {
     /// The files picked, as the chip lists them (renames include the old path too).
     paths: Vec<String>,
     message: String,
-    author_name: String,
-    author_email: String,
-    sign: bool,
+    #[serde(default)]
+    prefs: GitPrefs,
     push: bool,
 }
 
@@ -95,28 +171,15 @@ fn commit(req: &CommitRequest) -> Result<CommitDone, String> {
     git(dir, &add)?;
     let msg_file = std::env::temp_dir().join(format!("gc-commit-{}-{}.txt", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
     std::fs::write(&msg_file, req.message.trim()).map_err(|e| e.to_string())?;
-    let user_name = format!("user.name={}", req.author_name.trim());
-    let user_email = format!("user.email={}", req.author_email.trim());
     let msg_path = msg_file.to_string_lossy().into_owned();
-    let mut args = vec![];
-    if !req.author_name.trim().is_empty() {
-        args.extend(["-c", &user_name]);
-    }
-    if !req.author_email.trim().is_empty() {
-        args.extend(["-c", &user_email]);
-    }
-    args.extend(["commit", "-q", "-F", &msg_path]);
-    if req.sign {
-        args.push("-S");
-    }
-    args.push("--");
+    let mut args = vec!["commit", "-q", "-F", &msg_path, "--"];
     args.extend(req.paths.iter().map(String::as_str));
-    let res = git(dir, &args);
+    let res = git_with(dir, &req.prefs, &args);
     let _ = std::fs::remove_file(&msg_file);
     res?;
     let mut done = CommitDone { commit: git(dir, &["rev-parse", "--short", "HEAD"])?, pushed: false, warning: None };
     if req.push {
-        match push(dir) {
+        match push(dir, &req.prefs) {
             Ok(()) => done.pushed = true,
             Err(e) => done.warning = Some(e),
         }
@@ -134,6 +197,17 @@ pub struct MessageRequest {
     config_dir: Option<String>,
     api_key_account: Option<String>,
     model: String,
+    /// "Italian" or "English"; None: the language of the recent commits.
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// What to ask about the language of a proposed commit message.
+pub fn language_rule(language: Option<&str>) -> String {
+    match language {
+        Some(l) => format!("Write it in {l}, in the style of the repository's recent subjects"),
+        None => "Match the language and style of the repository's recent subjects".into(),
+    }
 }
 
 /// A commit message proposed by Claude for the picked files, in the style of the
@@ -159,7 +233,8 @@ pub async fn git_commit_message(req: MessageRequest) -> Result<Option<String>, S
         let prompt = format!(
             "Write the git commit message for these changes, made in this chat. Reply with the message only: \
              a subject line of at most 72 characters, a blank line, then a short body. No quotes, no code fences. \
-             Match the language and style of the repository's recent subjects:\n{recent}\n\nThe changed files:\n{stat}"
+             {}:\n{recent}\n\nThe changed files:\n{stat}",
+            language_rule(req.language.as_deref())
         );
         let text = crate::history::ask_session(&req.session_id, &req.cwd, req.config_dir.as_deref(), req.api_key_account.as_deref(), &req.model, &prompt);
         Ok(text.map(|t| t.trim().trim_matches('`').trim().to_string()))
@@ -170,19 +245,181 @@ pub async fn git_commit_message(req: MessageRequest) -> Result<Option<String>, S
 // ---- sync ----------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn git_push(dir: String) -> Result<(), String> {
-    blocking(move || push(Path::new(&dir))).await
+pub async fn git_push(dir: String, prefs: Option<GitPrefs>) -> Result<(), String> {
+    blocking(move || push(Path::new(&dir), &prefs.unwrap_or_default())).await
 }
 
 /// Fast-forward only: a pull never makes a merge commit or leaves conflicts behind.
 #[tauri::command]
-pub async fn git_pull(dir: String) -> Result<(), String> {
-    blocking(move || git(Path::new(&dir), &["pull", "--ff-only"]).map(drop)).await
+pub async fn git_pull(dir: String, prefs: Option<GitPrefs>) -> Result<(), String> {
+    blocking(move || git_remote(Path::new(&dir), &prefs.unwrap_or_default(), &["pull", "--ff-only"]).map(drop)).await
+}
+
+/// From the upstream's remote, or from the settings' remote when there's no upstream.
+#[tauri::command]
+pub async fn git_fetch(dir: String, prefs: Option<GitPrefs>) -> Result<(), String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let prefs = prefs.unwrap_or_default();
+        if has_upstream(dir) || prefs.remote.is_none() {
+            return git_remote(dir, &prefs, &["fetch", "--prune"]).map(drop);
+        }
+        let remote = pick_remote(dir, &prefs)?;
+        git_remote(dir, &prefs, &["fetch", "--prune", &remote]).map(drop)
+    })
+    .await
+}
+
+// ---- settings ------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Remote {
+    name: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKey {
+    /// Full path of the private key.
+    path: String,
+    name: String,
+    /// "RSA", "ED25519", "ECDSA"…
+    kind: String,
+    comment: String,
+}
+
+/// What git does on its own, shown next to each setting ("as git").
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDefaults {
+    /// The repo's root: the settings are kept by it.
+    root: String,
+    author_name: String,
+    author_email: String,
+    /// "global", "local", "system"…: where the author comes from.
+    author_source: Option<String>,
+    sign: bool,
+    remotes: Vec<Remote>,
+    keys: Vec<SshKey>,
+}
+
+fn git_config(dir: &Path, key: &str) -> Option<String> {
+    git(dir, &["config", "--get", key]).ok().filter(|v| !v.is_empty())
 }
 
 #[tauri::command]
-pub async fn git_fetch(dir: String) -> Result<(), String> {
-    blocking(move || git(Path::new(&dir), &["fetch", "--prune"]).map(drop)).await
+pub async fn git_defaults(dir: String) -> Result<GitDefaults, String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let root = git(dir, &["rev-parse", "--show-toplevel"])?;
+        let remotes = git(dir, &["remote"]).unwrap_or_default().lines().filter(|l| !l.is_empty())
+            .map(|name| Remote { name: name.to_string(), url: git(dir, &["remote", "get-url", name]).unwrap_or_default() })
+            .collect();
+        Ok(GitDefaults {
+            root: root.replace('/', "\\"),
+            author_name: git_config(dir, "user.name").unwrap_or_default(),
+            author_email: git_config(dir, "user.email").unwrap_or_default(),
+            author_source: git(dir, &["config", "--show-scope", "--get", "user.email"]).ok().and_then(|s| s.split_whitespace().next().map(String::from)),
+            sign: git_config(dir, "commit.gpgsign").is_some_and(|v| v == "true"),
+            remotes,
+            keys: ssh_keys(),
+        })
+    })
+    .await
+}
+
+/// The private keys in ~/.ssh: the files with a `.pub` next to them.
+fn ssh_keys() -> Vec<SshKey> {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else { return vec![] };
+    let dir = Path::new(&home).join(".ssh");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
+    let mut out: Vec<SshKey> = rd
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let name = file.strip_suffix(".pub")?;
+            let private = dir.join(name);
+            if !private.is_file() {
+                return None;
+            }
+            let (kind, comment) = describe_pub(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            Some(SshKey { path: private.to_string_lossy().into_owned(), name: name.to_string(), kind, comment })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// "ssh-ed25519 AAAA… comment" → ("ED25519", "comment").
+fn describe_pub(text: &str) -> (String, String) {
+    let mut it = text.split_whitespace();
+    let algo = it.next().unwrap_or_default();
+    let _ = it.next();
+    let comment = it.collect::<Vec<_>>().join(" ");
+    let kind = match algo {
+        "ssh-rsa" => "RSA".to_string(),
+        "ssh-ed25519" => "ED25519".to_string(),
+        "ssh-dss" => "DSA".to_string(),
+        a if a.starts_with("ecdsa-") => "ECDSA".to_string(),
+        a if a.starts_with("sk-") => "FIDO".to_string(),
+        a => a.to_string(),
+    };
+    (kind, comment)
+}
+
+/// Try the remote with settings not saved yet (`git ls-remote --heads`, at most
+/// 30 seconds): the number of branches it has.
+#[tauri::command]
+pub async fn git_test_remote(dir: String, prefs: GitPrefs) -> Result<usize, String> {
+    blocking(move || {
+        let dir = Path::new(&dir);
+        let remote = pick_remote(dir, &prefs)?;
+        let mut cmd = command(dir, &prefs, &["ls-remote", "--heads", &remote]);
+        let out = run_for(&mut cmd, std::time::Duration::from_secs(30))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).count())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    })
+    .await
+}
+
+/// Run a command, killing it when it takes longer than `limit`.
+pub(crate) fn run_for(cmd: &mut Command, limit: std::time::Duration) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("git: {e}"))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        if start.elapsed() > limit {
+            // With the helpers git started (remote-https, ssh), which hold the pipes open.
+            crate::history::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            let secs = limit.as_secs();
+            let span = if secs >= 120 { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
+            return Err(format!("No answer from the remote within {span}: stopped. Check the connection and the credentials, then try again."));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
 // ---- stash ---------------------------------------------------------------------------
@@ -420,9 +657,7 @@ pub async fn git_stash_summarize(req: StashSummaryRequest) -> Result<Option<Stas
         let title = req.title.filter(|t| !t.trim().is_empty()).unwrap_or(title);
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let note = StashNote { title, summary, at };
-        let path = note_path(&req.sha);
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-        std::fs::write(&path, serde_json::to_string(&note).unwrap_or_default()).map_err(|e| e.to_string())?;
+        store::write_atomic(&note_path(&req.sha), serde_json::to_string(&note).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
         Ok(Some(note))
     })
     .await
@@ -507,11 +742,20 @@ mod tests {
 
     #[test]
     fn parses_stashes() {
-        let s = "stash@{0}\0aaa\0On main: header cartelle\01764000000\nstash@{1}\0bbb\0WIP on feature/x: c79fe82 Release v0.1.0\01763000000";
+        let s = "stash@{0}\x00aaa\x00On main: header cartelle\x001764000000\nstash@{1}\x00bbb\x00WIP on feature/x: c79fe82 Release v0.1.0\x001763000000";
         assert_eq!(parse_stashes(s), [
             Stash { index: 0, sha: "aaa".into(), message: "header cartelle".into(), branch: Some("main".into()), time: 1764000000, files: 0, base: None, note: None },
             Stash { index: 1, sha: "bbb".into(), message: "WIP on feature/x: c79fe82 Release v0.1.0".into(), branch: Some("feature/x".into()), time: 1763000000, files: 0, base: None, note: None },
         ]);
+    }
+
+    #[test]
+    fn prefs_become_options_and_ssh_command() {
+        let p = GitPrefs { author_name: " Ann ".into(), sign: Some(true), ssh_key: Some(r"C:\Users\a b\.ssh\k".into()), ..Default::default() };
+        assert_eq!(p.config_args(), ["-c", "user.name=Ann", "-c", "commit.gpgsign=true"]);
+        assert!(p.ssh_command().unwrap().starts_with(r#"ssh -i "C:/Users/a b/.ssh/k" -o IdentitiesOnly=yes"#));
+        assert!(GitPrefs::default().config_args().is_empty() && GitPrefs::default().ssh_command().is_none());
+        assert_eq!(describe_pub("ssh-ed25519 AAAA marco@pc\n"), ("ED25519".into(), "marco@pc".into()));
     }
 
     #[test]
@@ -546,9 +790,7 @@ mod tests {
             dir: d.to_string_lossy().into(),
             paths: vec!["a.txt".into(), "c.txt".into()],
             message: "Second\n\nBody".into(),
-            author_name: "Someone".into(),
-            author_email: "someone@example.com".into(),
-            sign: false,
+            prefs: GitPrefs { author_name: "Someone".into(), author_email: "someone@example.com".into(), sign: Some(false), ..Default::default() },
             push: false,
         };
         let done = commit(&req).unwrap();

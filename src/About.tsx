@@ -1,5 +1,7 @@
 // Help ▸ About Gian Claudio: versions, update state and project links.
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { useEscape } from "./escape";
+import { useModalFocus } from "./ui";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Icon } from "./icons";
 import { Logo } from "./Logo";
@@ -26,18 +28,16 @@ export function About({ appVersion, claudeVersion, appUpdate, onCheck, onInstall
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", k);
-    return () => window.removeEventListener("keydown", k);
-  }, [onClose]);
+  const box = useRef<HTMLDivElement>(null);
+  useEscape(onClose);
+  useModalFocus(box);
 
   const busy = appUpdate.status === "checking" || appUpdate.status === "installing";
   const link = (url: string) => () => openUrl(url).catch(() => {});
 
   return (
     <div className="ov" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dlg about" role="dialog" aria-modal="true" aria-label={t("About Gian Claudio")}>
+      <div className="dlg about" ref={box} tabIndex={-1} role="dialog" aria-modal="true" aria-label={t("About Gian Claudio")}>
         <button className="icon-btn about-x" title={t("Close")} onClick={onClose}><Icon name="x" /></button>
         <Logo height={56} />
         <h2>Gian Claudio</h2>

@@ -62,7 +62,7 @@ export function StashPanel({ dir, sha, summarizing, canSummarize, version, onSum
   useEffect(() => {
     if (!shownFile) return setDiff(null);
     let alive = true;
-    api.gitStashDiff(dir, sha, shownFile.path, shownFile.untracked).then((d) => alive && setDiff(d));
+    api.gitStashDiff(dir, sha, shownFile.path, shownFile.untracked).then((d) => alive && setDiff(d), () => alive && setDiff(""));
     return () => { alive = false; };
   }, [dir, sha, shownFile?.path, shownFile?.untracked]);
 

@@ -34,16 +34,44 @@ pub async fn link_resolve(cwd: String, candidates: Vec<String>) -> Result<Vec<Op
     .map_err(|e| e.to_string())
 }
 
-/// Open a URL in the browser, or a file / folder with its default program.
+/// Extensions Windows runs rather than opens: a Ctrl+click on one of these (text
+/// printed by a program, so possibly by anyone) only shows it in Explorer.
+const RUNNABLE: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "msc",
+    "scr", "lnk", "url", "pif", "reg", "hta", "cpl", "jar", "appref-ms", "application", "gadget", "inf", "scf", "sct", "settingcontent-ms",
+    "appx", "msix", "appinstaller", "library-ms", "search-ms", "py", "pyw", "pyc", "pyz", "sh",
+];
+
+fn is_runnable(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| RUNNABLE.contains(&e.as_str()))
+}
+
+/// Open a URL in the browser, or a file / folder with its default program;
+/// a program or script is only revealed in Explorer, never run.
 /// Off the main thread: a shell call there freezes the window (see open_folder).
 #[tauri::command]
 pub async fn link_open(target: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let lower = target.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") {
-            tauri_plugin_opener::open_url(&target, None::<&str>)
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return tauri_plugin_opener::open_url(&target, None::<&str>).map_err(|e| e.to_string());
+        }
+        // file:// links are files too: the same check applies.
+        let path = if lower.starts_with("file://") {
+            url::Url::parse(&target).ok().and_then(|u| u.to_file_path().ok()).ok_or_else(|| format!("Not a file link: {target}"))?
         } else {
-            tauri_plugin_opener::open_path(&target, None::<&str>)
+            PathBuf::from(&target)
+        };
+        // Checked again: the file may have changed since the link was found.
+        if !path.exists() {
+            return Err(format!("Not found: {}", path.display()));
+        }
+        if path.is_file() && is_runnable(&path) {
+            tauri_plugin_opener::reveal_item_in_dir(&path)
+        } else {
+            tauri_plugin_opener::open_path(&path, None::<&str>)
         }
         .map_err(|e| e.to_string())
     })
@@ -97,6 +125,12 @@ fn existing(cwd: &Path, s: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_and_scripts_are_not_run() {
+        assert!(is_runnable(Path::new(r"C:\x\install.BAT")) && is_runnable(Path::new("a/b.ps1")) && is_runnable(Path::new("x.lnk")));
+        assert!(!is_runnable(Path::new("notes.md")) && !is_runnable(Path::new("image.png")) && !is_runnable(Path::new("Makefile")));
+    }
 
     #[test]
     fn line_suffix() {

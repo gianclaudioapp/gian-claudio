@@ -67,10 +67,18 @@ pub async fn paste_lookup(config_dir: Option<String>, cwd: String, session_id: S
     .map_err(|e| e.to_string())?
 }
 
+/// Largest image file [`paste_image_file`] reads.
+const MAX_IMAGE_BYTES: u64 = 25 << 20;
+
 /// An image file pasted from the app (still in the prompt).
 #[tauri::command]
 pub async fn paste_image_file(path: String) -> Result<Paste, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // The preview carries the whole image as a data URL: a huge file would stall the window.
+        let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        if size > MAX_IMAGE_BYTES {
+            return Err(format!("The image is too large to preview ({} MB, at most {} MB).", size >> 20, MAX_IMAGE_BYTES >> 20));
+        }
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         Ok(image_paste(&bytes, mime_of(&path), path))
     })
@@ -121,7 +129,7 @@ pub async fn clipboard_write_image(path: String) -> Result<(), String> {
 fn scan_history(base: &Path, session_id: &str, want: Option<u32>, max_id: &mut u32) -> Option<String> {
     let file = std::fs::File::open(base.join("history.jsonl")).ok()?;
     let mut found = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in lossy_lines(file) {
         if !line.contains(session_id) || !line.contains("pastedContents") {
             continue;
         }
@@ -149,7 +157,7 @@ fn scan_history(base: &Path, session_id: &str, want: Option<u32>, max_id: &mut u
 fn scan_transcript(path: &Path, session_id: &str, want: Option<u32>, max_id: &mut u32) -> Option<Paste> {
     let file = std::fs::File::open(path).ok()?;
     let mut found = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in lossy_lines(file) {
         if !line.contains("\"imagePasteIds\"") {
             continue;
         }
@@ -169,12 +177,25 @@ fn scan_transcript(path: &Path, session_id: &str, want: Option<u32>, max_id: &mu
         let dir = store::data_dir().join("paste");
         let file = dir.join(format!("chat-{}-{}.{ext}", store::safe_name(session_id), want.unwrap_or(0)));
         if !file.exists() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&file, &bytes);
+            let _ = store::write_atomic(&file, &bytes);
         }
         found = Some(image_paste(&bytes, mime, file.to_string_lossy().into_owned()));
     }
     found
+}
+
+/// Every line of a file; one that isn't valid UTF-8 is read lossily instead of
+/// ending the reading (`lines()` stops at the first such line).
+fn lossy_lines(file: std::fs::File) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    std::iter::from_fn(move || {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(String::from_utf8_lossy(&buf).into_owned()),
+        }
+    })
 }
 
 fn text_paste(text: String) -> Paste {

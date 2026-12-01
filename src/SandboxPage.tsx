@@ -1,5 +1,6 @@
 // A context's sandboxes, listed like its past chats: name, the chat it was
 // detached from, state, files changed since then. A click opens it.
+import { poll } from "./poll";
 import { useEffect, useState } from "react";
 import { FileChange, api } from "./api";
 import { Icon } from "./icons";
@@ -34,9 +35,8 @@ export function SandboxPage({ ctx, account, sandboxes, stateOf, now, onOpen, onD
     const load = () =>
       Promise.all(sandboxes.map(async (sb) => [sb.id, await api.sandboxChanges(sb.sandbox!.root, sb.sandbox!.base)] as const))
         .then((list) => alive && setChanges(Object.fromEntries(list)));
-    load();
-    const timer = setInterval(load, 5000);
-    return () => { alive = false; clearInterval(timer); };
+    const stop = poll(load, 5000);
+    return () => { alive = false; stop(); };
   }, [sandboxes.map((s) => s.id).join(",")]);
 
   const sorted = [...sandboxes].sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0));

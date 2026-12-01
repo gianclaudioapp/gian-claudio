@@ -27,7 +27,7 @@ export function SearchPage({ initialQuery, contexts, accountOf, onOpen }: Props)
       return;
     }
     let alive = true;
-    const timer = setTimeout(() => api.historySearch(term).then((r) => alive && setHits(r)), 250);
+    const timer = setTimeout(() => api.historySearch(term).then((r) => alive && setHits(r), () => alive && setHits([])), 250);
     return () => {
       alive = false;
       clearTimeout(timer);

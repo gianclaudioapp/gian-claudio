@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-01 · Stability & Performance
+
+A stability release: fixes for data loss, freezes and rough edges found in a review of the whole app, plus git settings per repository.
+
+### Added
+- Git settings per repository, from a gear at the bottom right of the git chip's popup: author, commit signing, SSH key (the keys found in `~/.ssh`, or any file), remote, and the language of the commit messages Claude proposes. Each one starts from "as git" and shows what git would use. "Test connection" tries the remote with the settings before saving them. They are passed only to the git commands the app runs: the repository's and the global configuration don't change. SSH errors ("Public key authentication failed" and the like) now say what went wrong and where to pick the key.
+- Sandboxes have their own git settings, copied from the repository's when detached and then separate, changed from the branch dialog.
+
+### Changed
+- Detaching a chat into a sandbox with its uncommitted changes now copies them instead of moving them: the original folder is never touched, so a failed detach or a sandbox thrown away can't lose them. The sandbox's panel lists only the work done in the sandbox.
+- The commit view no longer edits the author and signing for one commit: it shows them, with a link to the git settings.
+- A second launch of the app brings the running one forward instead of starting another.
+- Ctrl+click on a program or script in a terminal (`.bat`, `.ps1`, `.exe`…) shows it in Explorer instead of running it.
+- A copied (non-git) sandbox keeps folders like `src/build`: build output is left out only at the project's root.
+- Popups, menus and dialogs: Escape closes only the topmost one and never reaches the terminal; dialogs keep the keyboard focus inside and give it back when they close; menus work with the arrow keys; popups stay inside the window.
+
+### Fixed
+- Applying a sandbox could stop halfway on an error, leaving the original folder half changed; it now works out every file first and writes each one whole. File names with accents broke Apply and the list of changes. With commit signing turned on in git, a sandbox's own bookkeeping commits failed.
+- The app could freeze while writing to a terminal whose program stopped reading, and when reading long chats, which are now read in a stream.
+- A terminal closed while starting kept listening to its process; a process that ended at once stayed registered; processes are now ended when the app quits.
+- The Usage page reloaded twice a second and could never finish loading.
+- Git push, pull and fetch could wait forever: they now stop after 5 minutes.
+- Spinners that never stopped when Claude failed (stash summary, proposed messages); the logo that stayed forever when the app couldn't load its state.
+- A new chat could start hidden, or twice, when its tab was closed while the old chat was being archived.
+- Detailed summaries were cut at the first heading Claude wrote.
+- The app's state, history and status files are written whole (no half-written file after a crash), and the previous state is kept as a backup.
+- The preview of a pasted image could open off screen; the folders popup had wrong borders; the Cooking popup opened under the header's chips.
+- Opening a pull request from a sandbox could wait forever on GitHub CLI: it now stops after 2 minutes.
+- "Past chats" in the chat's ⋯ menu shows how many there are; the search shortcut in the sidebar was always in Italian; Escape while renaming a chat could still save the new name.
+- Polling pauses while the window is hidden (the status that drives notifications keeps going).
+
 ## [0.3.0] - 2026-11-30 · Git in Hand
 
 ### Added

@@ -3,7 +3,7 @@ import { ContextMenu } from "./ui";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { UnlistenFn, listen } from "@tauri-apps/api/event";
 import { t } from "./i18n";
 import { placeholdersNearBottom, registerTerminalLinks } from "./terminalLinks";
 import { PasteTracker, openPaste, type ChatFiles, type PasteRef } from "./pastes";
@@ -167,19 +167,19 @@ export function Terminal({ spec, visible, onActivity, onExit, onTitle, fontSize,
     actions.current = { copy: () => copySelection(xterm), paste: () => pasteInto(xterm, pastes), selectAll: () => xterm.selectAll(), hasSelection: () => xterm.hasSelection(), focus: () => xterm.focus() };
     terminalActions.set(ptyId, actions.current);
 
+    // Each listener is kept as soon as it exists; if the tab closed meanwhile, it goes at once.
+    const keep = (u: UnlistenFn) => (disposed ? u() : unlisten.push(u));
     (async () => {
-      unlisten.push(
-        await listen<{ id: string; data: string }>("pty-output", (e) => {
-          if (e.payload.id !== ptyId) return;
-          xterm.write(e.payload.data);
-          cb.current.onActivity();
-        }),
-        await listen<{ id: string; code: number | null }>("pty-exit", (e) => {
-          if (e.payload.id !== ptyId) return;
-          xterm.write(`\r\n\x1b[90m${t("[session ended]")}\x1b[0m\r\n`);
-          cb.current.onExit(e.payload.code);
-        }),
-      );
+      keep(await listen<{ id: string; data: string }>("pty-output", (e) => {
+        if (e.payload.id !== ptyId) return;
+        xterm.write(e.payload.data);
+        cb.current.onActivity();
+      }));
+      keep(await listen<{ id: string; code: number | null }>("pty-exit", (e) => {
+        if (e.payload.id !== ptyId) return;
+        xterm.write(`\r\n\x1b[90m${t("[session ended]")}\x1b[0m\r\n`);
+        cb.current.onExit(e.payload.code);
+      }));
       if (disposed) return;
       try {
         await invoke("pty_spawn", {

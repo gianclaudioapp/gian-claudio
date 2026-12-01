@@ -33,16 +33,23 @@ export function PastePeek({ pref, anchor, tracker, onEnter, onLeave }: Props) {
   }, [pref.kind, pref.id, pref.lines, tracker]);
 
   // Above or below the placeholder, wherever there is more room; kept inside the window.
+  // Measured again whenever its size changes: an image grows once it has loaded.
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    const { width, height } = el.getBoundingClientRect();
-    const below = window.innerHeight - anchor.bottom;
-    const top = below >= height + GAP + MARGIN || below > anchor.top
-      ? Math.min(anchor.bottom + GAP, window.innerHeight - height - MARGIN)
-      : Math.max(MARGIN, anchor.top - height - GAP);
-    const left = Math.max(MARGIN, Math.min(anchor.left - 14, window.innerWidth - width - MARGIN));
-    setPos({ left, top });
+    const place = () => {
+      const { width, height } = el.getBoundingClientRect();
+      const below = window.innerHeight - anchor.bottom;
+      const top = below >= height + GAP + MARGIN || below > anchor.top
+        ? Math.min(anchor.bottom + GAP, window.innerHeight - height - MARGIN)
+        : Math.max(MARGIN, anchor.top - height - GAP);
+      const left = Math.max(MARGIN, Math.min(anchor.left - 14, window.innerWidth - width - MARGIN));
+      setPos({ left, top: Math.max(MARGIN, top) });
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [anchor, paste]);
 
   const title = pref.kind === "text" ? t("Pasted text #{n}", { n: pref.id }) : t("Image #{n}", { n: pref.id });

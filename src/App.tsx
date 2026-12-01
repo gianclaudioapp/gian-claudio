@@ -2,6 +2,7 @@ import { MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef,
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { poll } from "./poll";
 import { SearchPage } from "./SearchPage";
 import { Rich } from "./ReadOnlyChat";
 import { ChatRef, UsageDonut, UsagePage } from "./Usage";
@@ -23,7 +24,7 @@ import { GitChip, GitUntrustedChip, type StashHooks } from "./GitChip";
 import { StashPanel } from "./StashPanel";
 import { FolderChip } from "./FolderChip";
 import { terminalActions } from "./Terminal";
-import { Account, AppState, Chat, Context, HistoryEntry, newId, timeAgo, accVars, uniqueDirName, workingDir, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
+import { Account, AppState, Chat, Context, GitPrefs, HistoryEntry, commitLanguage, repoKey, newId, timeAgo, accVars, uniqueDirName, workingDir, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
 import { ReadOnlyChat } from "./ReadOnlyChat";
 import { SettingsPage } from "./SettingsPage";
 import { LaunchSpec, Terminal } from "./Terminal";
@@ -55,6 +56,8 @@ interface AuxTab {
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
+  /** The first load failed: shown instead of the logo, with a retry. */
+  const [bootError, setBootError] = useState<string | null>(null);
   const [paths, setPaths] = useState({ dataDir: "", homeDir: "" });
   const [claudeVersion, setClaudeVersion] = useState<string | null | undefined>(undefined);
   /** Latest published Claude Code: undefined = not checked yet, null = unknown (offline). */
@@ -110,9 +113,16 @@ export default function App() {
   // ---- load, persist, clock -------------------------------------------------
   useEffect(() => {
     (async () => {
-      const [s, p] = await Promise.all([api.loadState(), api.paths()]);
-      setPaths(p);
-      setState(s);
+      let s: AppState;
+      try {
+        const [loaded, p] = await Promise.all([api.loadState(), api.paths()]);
+        s = loaded;
+        setPaths(p);
+        setState(s);
+      } catch (e) {
+        setBootError(String(e));
+        return;
+      }
       checkClaude(true);
       appVersion().then(setAppVer);
       api.shellsList().then(setShellList);
@@ -120,11 +130,10 @@ export default function App() {
         .then((m) => { const k = m.get("Backquote"); if (k) setShellKey(k); }).catch(() => {});
       // Development builds are not installed: no update prompt there.
       if (!import.meta.env.DEV) checkApp(true);
-      const counts = await Promise.all(s.contexts.map(async (c) => [c.id, (await api.historyList(c.dirName)).length] as const));
+      const counts = await Promise.all(s.contexts.map(async (c) => [c.id, (await api.historyList(c.dirName).catch(() => [])).length] as const));
       setHistoryCounts(Object.fromEntries(counts));
     })();
-    const clock = setInterval(() => setNow(Date.now()), 500);
-    return () => clearInterval(clock);
+    return poll(() => setNow(Date.now()), 500);
   }, []);
 
   useEffect(() => {
@@ -162,10 +171,8 @@ export default function App() {
     if (!openSbx || !sb) return;
     const id = openSbx.id;
     let alive = true;
-    const load = () => api.sandboxChanges(sb.root, sb.base).then((f) => alive && setSbxFiles((x) => ({ ...x, [id]: f })));
-    load();
-    const timer = setInterval(load, 4000);
-    return () => { alive = false; clearInterval(timer); };
+    const stop = poll(() => api.sandboxChanges(sb.root, sb.base).then((f) => alive && setSbxFiles((x) => ({ ...x, [id]: f }))), 4000);
+    return () => { alive = false; stop(); };
   }, [openSbx?.id, openSbx?.sandbox?.base]);
 
   // Its summary: the saved one when it still matches, else written once when the panel opens.
@@ -346,16 +353,30 @@ export default function App() {
 
   function openContext(ctx: Context) {
     openTab(ctx.id);
-    if (runs[ctx.id]) return;
+    // A new chat being prepared starts by itself once the old one is archived.
+    if (runs[ctx.id] || startingChat.current.has(ctx.id)) return;
     if (ctx.chat) launch(ctx, ctx.chat, false);
     else startNewChat(ctx);
   }
+
+  /** Contexts whose new chat is being prepared (the old one archived): a second click waits for it. */
+  const startingChat = useRef(new Set<string>());
 
   /**
    * Replace the context's chat with a new one. The old chat is stopped and
    * archived (with its summary) first, so the new chat starts knowing about it.
    */
   async function startNewChat(ctx: Context) {
+    if (startingChat.current.has(ctx.id)) return;
+    startingChat.current.add(ctx.id);
+    try {
+      await newChatSteps(ctx);
+    } finally {
+      startingChat.current.delete(ctx.id);
+    }
+  }
+
+  async function newChatSteps(ctx: Context) {
     const old = ctx.chat;
     const chat: Chat = { sessionId: newId(), name: t("New chat"), startedAt: Date.now() };
     const next = { ...ctx, chat, lastUsed: Date.now() };
@@ -382,10 +403,12 @@ export default function App() {
         .catch(() => null);
       setArchiving((a) => ({ ...a, [ctx.id]: false }));
       setHistoryVersion((v) => v + 1);
-      const n = (await api.historyList(ctx.dirName)).length;
+      const n = (await api.historyList(ctx.dirName).catch(() => [])).length;
       setHistoryCounts((c) => ({ ...c, [ctx.id]: n }));
-      // The context may have been deleted meanwhile.
-      if (!stateRef.current?.contexts.some((c) => c.id === ctx.id)) return;
+      // The context may have been deleted, or its tab closed, meanwhile: the new
+      // chat then starts when the context is opened again.
+      const now = stateRef.current;
+      if (!now?.contexts.some((c) => c.id === ctx.id) || !now.openTabs.includes(ctx.id)) return;
     }
     await launch(next, chat, true);
   }
@@ -451,14 +474,13 @@ export default function App() {
         if (title) onTitle(c.id, title, true);
       }
     };
-    tick();
-    const timer = setInterval(tick, 2000);
-    return () => clearInterval(timer);
+    return poll(tick, 2000);
   }, []);
 
   const prevHook = useRef<Record<string, HookState>>({});
   useEffect(() => {
-    const timer = setInterval(async () => {
+    // Always, even with the window hidden: it drives the "Claude is done" notifications.
+    return poll(async () => {
       const entries = Object.entries(runs).filter(([id]) => !id.startsWith("aux:"));
       if (entries.length === 0) return;
       const read = await api.statusRead(entries.map(([, s]) => s.ptyId));
@@ -485,8 +507,7 @@ export default function App() {
       }
       prevHook.current = next;
       setHook((h) => (JSON.stringify(h) === JSON.stringify(next) ? h : next));
-    }, 700);
-    return () => clearInterval(timer);
+    }, 700, { always: true, now: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runs]);
 
@@ -608,7 +629,8 @@ export default function App() {
       shell: parent.shell,
       sandbox: {
         parentId: parent.id, origin: parent.chat.name, createdAt: now, kind: made.kind,
-        root: made.root, meta: made.meta, repo: made.repo, base: made.base, start: made.base, forkFrom: parent.chat.sessionId,
+        root: made.root, meta: made.meta, repo: made.repo, base: made.base, start: made.start ?? made.base, forkFrom: parent.chat.sessionId,
+        gitPrefs: made.repo ? stateRef.current?.gitPrefs[repoKey(made.repo)] : undefined,
       },
     };
     update((s) => ({
@@ -661,17 +683,19 @@ export default function App() {
     return api.sandboxCommitMessage({
       root: info.root, start: info.start ?? info.base ?? "", repo: info.repo, sessionId: sb.chat.sessionId, cwd: workingDir(sb),
       configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null, model: s.settings.summaryModel,
+      language: commitLanguage(info.gitPrefs),
     });
   }
 
   /** Claude's proposal for a commit message of the working folder's changes (the git chip). */
-  async function proposeGitMessage(ctx: Context, paths: string[]): Promise<string | null> {
+  async function proposeGitMessage(ctx: Context, paths: string[], language: string | null): Promise<string | null> {
     const s = stateRef.current;
     if (!ctx.chat || !s || s.settings.summaryModel === "off") return null;
     const acc = accountOf(ctx.accountId);
     return api.gitCommitMessage({
       dir: workingDir(ctx), paths, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
       configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null, model: s.settings.summaryModel,
+      language,
     });
   }
 
@@ -687,22 +711,33 @@ export default function App() {
     if (!ctx.chat || !s || s.settings.summaryModel === "off") return;
     const acc = accountOf(ctx.accountId);
     setStashSumm((x) => ({ ...x, [sha]: true }));
-    await api.gitStashSummarize({
-      dir: workingDir(ctx), sha, title, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
-      configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null,
-      model: s.settings.summaryModel, language: lang() === "it" ? "Italian" : "English",
-    });
-    setStashSumm((x) => ({ ...x, [sha]: false }));
-    setStashVer((v) => v + 1);
+    try {
+      await api.gitStashSummarize({
+        dir: workingDir(ctx), sha, title, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
+        configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null,
+        model: s.settings.summaryModel, language: lang() === "it" ? "Italian" : "English",
+      });
+    } catch {
+      /* no summary: the stash keeps git's name */
+    } finally {
+      setStashSumm((x) => ({ ...x, [sha]: false }));
+      setStashVer((v) => v + 1);
+    }
   }
 
   async function branchSandbox(sb: Context, input: BranchInput) {
     const info = sb.sandbox!;
     const done = await api.sandboxBranch({
       root: info.root, repo: info.repo!, start: info.start ?? info.base ?? "", existing: info.branch ?? null, ...input,
+      prefs: { ...(info.gitPrefs ?? {}) } as GitPrefs,
     });
     patchContext(sb.id, { sandbox: { ...info, branch: done.branch } });
     return done;
+  }
+
+  /** The app's git settings of a repo (the git chip), by `repoKey` of its root. */
+  function saveGitPrefs(key: string, p: GitPrefs) {
+    update((s) => ({ ...s, gitPrefs: { ...s.gitPrefs, [key]: p } }));
   }
 
   // ---- terminal panel (shells next to Claude) -------------------------------------
@@ -872,7 +907,22 @@ export default function App() {
       .sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0));
   }, [state?.contexts, query]);
 
-  if (!state) return <div className="boot"><Logo height={56} /></div>;
+  if (!state) {
+    return (
+      <div className="boot">
+        <div className="boot-in">
+          <Logo height={56} />
+          {bootError && (
+            <>
+              <p>{t("Gian Claudio couldn't start.")}</p>
+              <code>{bootError}</code>
+              <button className="btn pri" onClick={() => window.location.reload()}>{t("Try again")}</button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
   setLang(resolveLang(state.settings.language));
 
   // A stale active id (tab closed, context gone) falls back to the empty state.
@@ -998,7 +1048,7 @@ export default function App() {
         <div className="sb-list">
           {query.trim().length >= 2 && (
             <button className="sb-search" onClick={() => openSearch(query.trim())}>
-              <Icon name="search" size={14} /><span>Cerca «{query.trim()}» nelle chat passate</span>
+              <Icon name="search" size={14} /><span>{t("Search «{q}» in past chats", { q: query.trim() })}</span>
             </button>
           )}
           {sorted.length === 0 && <p className="sb-empty">{query ? t("No context with this name.") : t("No contexts yet. Create one to get started.")}</p>}
@@ -1107,7 +1157,7 @@ export default function App() {
           })()}
           {active?.startsWith("history:") && ctxById(ctxOfTab(active)) && (() => {
             const c = ctxById(ctxOfTab(active))!;
-            return <HistoryPage ctx={c} account={accountOf(c.accountId)} historyRoot={historyRoot(c.dirName)} version={historyVersion}
+            return <HistoryPage key={c.id} ctx={c} account={accountOf(c.accountId)} historyRoot={historyRoot(c.dirName)} version={historyVersion}
               onToggleImportant={(e, on) => setImportant(c, e, on)}
               onOpen={(e) => openPast(c.id, e)} />;
           })()}
@@ -1117,7 +1167,7 @@ export default function App() {
           )}
           {active?.startsWith("read:") && readEntries[active] && ctxById(ctxOfTab(active)) && (() => {
             const c = ctxById(ctxOfTab(active))!;
-            return <ReadOnlyChat entry={readEntries[active]} currentChatBusy={isWorking(c.id)} onResume={(p) => resumeInCurrent(c, p)}
+            return <ReadOnlyChat key={active} entry={readEntries[active]} currentChatBusy={isWorking(c.id)} onResume={(p) => resumeInCurrent(c, p)}
               onToggleImportant={(on) => setImportant(c, readEntries[active], on)} />;
           })()}
           {active === ACCOUNTS && (
@@ -1144,13 +1194,14 @@ export default function App() {
               onUsage={() => openTab(`usage:${activeCtx.accountId}`)}
               onRename={(name) => activeCtx.chat && patchContext(activeCtx.id, { chat: { ...activeCtx.chat, name, nameLocked: true } })}
               onNewChat={() => startNewChat(activeCtx)}
-              onHistory={() => openTab(`history:${activeCtx.id}`)}
+              onHistory={() => openTab(`history:${activeCtx.id}`)} historyCount={historyCounts[activeCtx.id] ?? 0}
               onEdit={() => openTab(`edit:${activeCtx.id}`)}
               onDelete={() => setDeleting(activeCtx)}
               shellOpen={shellOpen} shellHint={shellHint} onToggleShell={() => toggleShell(activeCtx)}
               shellCount={shells[activeCtx.id]?.tabs.length ?? 0}
               repo={activeCtx.sandbox ? null : repo[workingDir(activeCtx)] ?? null} repoDir={workingDir(activeCtx)} onRepoRefresh={loadRepo}
-              proposeGit={activeCtx.chat && state.settings.summaryModel !== "off" ? (paths) => proposeGitMessage(activeCtx, paths) : undefined}
+              proposeGit={activeCtx.chat && state.settings.summaryModel !== "off" ? (paths, language) => proposeGitMessage(activeCtx, paths, language) : undefined}
+              gitPrefs={state.gitPrefs} onSaveGitPrefs={saveGitPrefs}
               stash={{
                 summarizing: stashSumm, version: stashVer, canSummarize: canSummarizeStash(activeCtx),
                 onStashed: (sha, name) => { summarizeStash(activeCtx, sha, name || null); },
@@ -1276,6 +1327,11 @@ export default function App() {
       {branching?.sandbox?.repo && (
         <BranchDialog repo={branching.sandbox.repo} start={branching.sandbox.start ?? branching.sandbox.base ?? "HEAD"} existing={branching.sandbox.branch}
           defaultName={slug(branching.chat?.name ?? "") || "sandbox"} proposeMessage={() => proposeCommitMessage(branching)}
+          sandboxName={branching.chat?.name ?? branching.name} prefs={branching.sandbox.gitPrefs ?? null}
+          onSavePrefs={(p) => {
+            patchContext(branching.id, { sandbox: { ...branching.sandbox!, gitPrefs: p } });
+            setBranching((b) => (b && b.sandbox ? { ...b, sandbox: { ...b.sandbox, gitPrefs: p } } : b));
+          }}
           onCreate={(input) => branchSandbox(branching, input)} onClose={() => setBranching(null)} />
       )}
       {detaching?.chat && (
@@ -1290,11 +1346,12 @@ export default function App() {
   );
 }
 
-function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, onUsage, onRename, onNewChat, onHistory, onEdit, onDelete, shellOpen, shellHint, onToggleShell, shellCount, repo, repoDir, onRepoRefresh, proposeGit, stash, onDetach, onOpenFolder, sandboxCount, onSandboxes, changesCount, changesOpen, onToggleChanges }: {
+function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, onUsage, onRename, onNewChat, onHistory, historyCount, onEdit, onDelete, shellOpen, shellHint, onToggleShell, shellCount, repo, repoDir, onRepoRefresh, proposeGit, gitPrefs, onSaveGitPrefs, stash, onDetach, onOpenFolder, sandboxCount, onSandboxes, changesCount, changesOpen, onToggleChanges }: {
   ctx: Context; working: boolean; waiting: boolean; archiving: boolean; limits: AccountLimits | null; line: ContextLine | null; chatRef: ChatRef | null; onUsage: () => void;
-  onRename: (name: string) => void; onNewChat: () => void; onHistory: () => void; onEdit: () => void; onDelete: () => void;
+  onRename: (name: string) => void; onNewChat: () => void; onHistory: () => void; historyCount: number; onEdit: () => void; onDelete: () => void;
   shellOpen: boolean; shellHint: string; onToggleShell: () => void; shellCount: number;
-  repo: GitState | null; repoDir: string; onRepoRefresh: () => void; proposeGit?: (paths: string[]) => Promise<string | null>; stash: StashHooks;
+  repo: GitState | null; repoDir: string; onRepoRefresh: () => void; proposeGit?: (paths: string[], language: string | null) => Promise<string | null>; stash: StashHooks;
+  gitPrefs: Record<string, GitPrefs>; onSaveGitPrefs: (key: string, p: GitPrefs) => void;
   onDetach: () => void; onOpenFolder: () => void; sandboxCount: number; onSandboxes: () => void;
   changesCount: number; changesOpen: boolean; onToggleChanges: () => void;
 }) {
@@ -1303,8 +1360,11 @@ function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, o
   const [draft, setDraft] = useState("");
   const title = ctx.chat?.name ?? ctx.name;
 
+  // Escape cancels: the blur that may follow must not save the draft.
+  const cancelled = useRef(false);
   function commit() {
-    if (draft.trim()) onRename(draft.trim());
+    if (!cancelled.current && draft.trim()) onRename(draft.trim());
+    cancelled.current = false;
     setEditing(false);
   }
 
@@ -1312,11 +1372,11 @@ function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, o
     <div className="chat-head">
       {editing ? (
         <input className="name-input" autoFocus value={draft} onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); if (e.key === "Escape") setEditing(false); }} />
+          onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); if (e.key === "Escape") { cancelled.current = true; setEditing(false); } }} />
       ) : (
         <>
           <h1>{title}</h1>
-          <button className="icon-btn" title={t("Rename chat")} onClick={() => { setDraft(title); setEditing(true); }}><Icon name="pen" size={14} /></button>
+          <button className="icon-btn" title={t("Rename chat")} onClick={() => { cancelled.current = false; setDraft(title); setEditing(true); }}><Icon name="pen" size={14} /></button>
         </>
       )}
       {sbx && (
@@ -1327,7 +1387,7 @@ function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, o
       {!sbx && ctx.folders.length > 0 && (
         <>
           <FolderChip folders={ctx.folders.map((f) => f.path)} working={ctx.workingIndex} />
-          {repo?.repo && <GitChip key={repoDir} status={repo.repo} dir={repoDir} onRefresh={onRepoRefresh} working={working} proposeMessage={proposeGit} stash={stash} />}
+          {repo?.repo && <GitChip key={repoDir} status={repo.repo} dir={repoDir} onRefresh={onRepoRefresh} working={working} proposeMessage={proposeGit} stash={stash} prefs={gitPrefs} onSavePrefs={onSaveGitPrefs} />}
           {repo?.untrusted && <GitUntrustedChip path={repo.untrusted} onTrusted={onRepoRefresh} />}
         </>
       )}
@@ -1354,7 +1414,7 @@ function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, o
           { label: t("Open folder"), icon: "folder", onClick: onOpenFolder },
           { label: t("Throw away the sandbox…"), icon: "trash", danger: true, onClick: onDelete },
         ] : [
-          { label: t("Past chats"), icon: "clock", onClick: onHistory },
+          { label: t("Past chats ({n})", { n: historyCount }), icon: "clock", onClick: onHistory },
           { label: t("Sandboxes ({n})", { n: sandboxCount }), icon: "box", onClick: onSandboxes },
           { label: t("Edit context"), icon: "pen", onClick: onEdit },
           { label: t("Delete context"), icon: "trash", danger: true, onClick: onDelete },

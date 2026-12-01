@@ -18,7 +18,14 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // First: a second launch (Start menu, autostart, shortcut) only brings the running
+    // app forward, instead of a second app sharing the same files. Not in a dev build:
+    // it has the installed app's identifier, and must run next to it (see store::DEV).
+    if !store::DEV {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| status::show_main(app)));
+    }
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -32,29 +39,31 @@ pub fn run() {
         .manage(pty::PtyState::default())
         .setup(|app| {
             history::migrate_legacy_layout();
+            status::prune_status_files();
             status::setup_tray(app)?;
             status::setup_shortcut(app)?;
-            if store::DEV {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.set_title("Gian Claudio (dev)");
-                }
+            if store::DEV
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.set_title("Gian Claudio (dev)");
             }
             // Started with Windows: stay in the tray until called.
-            if std::env::args().any(|a| a == "--minimized") {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
-                }
+            if std::env::args().any(|a| a == "--minimized")
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
             }
             Ok(())
         })
         .on_window_event(|window, event| {
             // Closing hides to the tray, so running chats keep going. Not in a
             // dev build: there the × really quits, like any test run.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if !store::DEV && status::CLOSE_TO_TRAY.load(Ordering::Relaxed) {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && !store::DEV
+                && status::CLOSE_TO_TRAY.load(Ordering::Relaxed)
+            {
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -119,6 +128,8 @@ pub fn run() {
             gitops::git_push,
             gitops::git_pull,
             gitops::git_fetch,
+            gitops::git_defaults,
+            gitops::git_test_remote,
             gitops::git_stash_list,
             gitops::git_stash_push,
             gitops::git_stash_do,
@@ -134,8 +145,14 @@ pub fn run() {
             usage::usage_sessions,
             quit_app
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running tauri application");
+    app.run(|app, event| {
+        // However the app ends (tray Quit, last window closed), the chats' processes end with it.
+        if let tauri::RunEvent::Exit = event {
+            app.state::<pty::PtyState>().kill_all();
+        }
+    });
 }
 
 /// Really quit (the close button only hides to the tray).

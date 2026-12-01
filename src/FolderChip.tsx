@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
 import { t } from "./i18n";
+import { useEscape } from "./escape";
+import { keepInside } from "./ui";
 import { api } from "./api";
 import { folderName } from "./model";
 
@@ -26,16 +28,12 @@ export function FolderChip({ folders, working }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const main = folders[working] ?? folders[0];
 
+  useEscape(() => close(), open);
   useEffect(() => {
     if (!open) return;
     const outside = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && close();
-    const key = (e: KeyboardEvent) => e.key === "Escape" && close();
     window.addEventListener("mousedown", outside);
-    window.addEventListener("keydown", key);
-    return () => {
-      window.removeEventListener("mousedown", outside);
-      window.removeEventListener("keydown", key);
-    };
+    return () => window.removeEventListener("mousedown", outside);
   }, [open]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
@@ -82,7 +80,7 @@ export function FolderChip({ folders, working }: Props) {
         </button>
       </div>
       {open && (
-        <div className="fpop" role="menu" aria-label={t("Folders of this context")}>
+        <div className="fpop" ref={keepInside} role="menu" aria-label={t("Folders of this context")}>
           <div className="frows">
             <FolderRow path={main} working onOpen={openFolder} />
             <div className="fdiv" />
@@ -97,7 +95,7 @@ export function FolderChip({ folders, working }: Props) {
 
 function FolderRow({ path, working, onOpen }: { path: string; working?: boolean; onOpen: (path: string) => void }) {
   return (
-    <button className="frow" role="menuitem" title={t("Open the folder: {path}", { path })} onClick={() => onOpen(path)}>
+    <button className="fprow" role="menuitem" title={t("Open the folder: {path}", { path })} onClick={() => onOpen(path)}>
       <span className="fic"><Icon name="folder" size={14} /></span>
       <span className="ftx">
         <span className="fnm">{folderName(path)}{working && <span className="ftag">{t("working")}</span>}</span>

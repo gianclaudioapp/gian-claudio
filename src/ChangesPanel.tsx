@@ -52,7 +52,7 @@ export function ChangesPanel({ files, root, base, summary, summarizing, summaryO
   useEffect(() => {
     if (!shown || !base) return setDiff(null);
     let alive = true;
-    api.sandboxDiff(root, base, shown).then((d) => alive && setDiff(d));
+    api.sandboxDiff(root, base, shown).then((d) => alive && setDiff(d), () => alive && setDiff(""));
     return () => { alive = false; };
   }, [shown, base, root, filesKey]);
 

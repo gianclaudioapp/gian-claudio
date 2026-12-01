@@ -1,3 +1,5 @@
+// First: its Escape listener must run before any other (see escape.ts).
+import "./escape";
 import ReactDOM from "react-dom/client";
 import "@fontsource/geist-sans/400.css";
 import "@fontsource/geist-sans/500.css";

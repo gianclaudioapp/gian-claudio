@@ -1,4 +1,4 @@
-// "Detach into a Sandbox": name, whether to move the uncommitted changes, and
+// "Detach into a Sandbox": name, whether to copy the uncommitted changes, and
 // which files ignored by git to copy. Folders that get regenerated (node_modules,
 // target, .venv…) are left out unless picked.
 import { useEffect, useState } from "react";
@@ -119,8 +119,8 @@ export function SandboxDialog({ dir, defaultName, remembered, onCancel, onCreate
         <label className="check sbx-carry">
           <input type="checkbox" checked={carry} onChange={(e) => setCarry(e.target.checked)} />
           <span>
-            <b>{scan.changes === 1 ? t("Move the uncommitted changes (1 file)") : t("Move the uncommitted changes ({n} files)", { n: scan.changes })}</b>
-            <span className="hint">{t("They move into the sandbox and this folder goes back to the last commit. Otherwise the sandbox starts from the last commit.")}</span>
+            <b>{scan.changes === 1 ? t("Bring the uncommitted changes (1 file)") : t("Bring the uncommitted changes ({n} files)", { n: scan.changes })}</b>
+            <span className="hint">{t("The sandbox starts with your changes; this folder stays as it is. Otherwise the sandbox starts from the last commit.")}</span>
           </span>
         </label>
       )}

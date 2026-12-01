@@ -134,19 +134,64 @@ pub fn app_paths() -> AppPaths {
     }
 }
 
+/// Replace a file with `data`: written to a temporary file next to it (a name of
+/// its own per process and call, so parallel writers never share one), flushed to
+/// disk, then renamed over it. A crash or a reader never sees half a file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}-{seq}.gc-tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    let result = written.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Whether `p` lies strictly inside `dir` (never `dir` itself), checked before
+/// deleting or rewriting anything the frontend names. Any `..` is refused, and
+/// existing paths are compared resolved, so a link can't lead outside either.
+pub fn strictly_inside(p: &Path, dir: &Path) -> bool {
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let resolved = |x: &Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    let (p, dir) = (resolved(p), resolved(dir));
+    p != dir && p.starts_with(&dir)
+}
+
+fn valid_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// The saved state; the previous good copy when state.json is empty or broken.
 #[tauri::command]
 pub fn state_load() -> Option<String> {
-    std::fs::read_to_string(data_dir().join("state.json")).ok()
+    let dir = data_dir();
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().filter(|t| valid_json(t));
+    read("state.json").or_else(|| read("state.json.bak"))
 }
 
 #[tauri::command]
 pub fn state_save(json: String) -> Result<(), String> {
     let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // Write then rename, so a crash never leaves a half-written state file.
-    let tmp = dir.join("state.json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("state.json")).map_err(|e| e.to_string())
+    let path = dir.join("state.json");
+    // The current file, when it is good, becomes the backup state_load falls back on.
+    if let Ok(prev) = std::fs::read_to_string(&path)
+        && valid_json(&prev)
+    {
+        let _ = write_atomic(&dir.join("state.json.bak"), prev.as_bytes());
+    }
+    write_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Create (if needed) the isolated config folder of an account.
@@ -194,7 +239,7 @@ pub fn account_remove(id: String, config_dir: Option<String>) -> Result<(), Stri
     if let Some(dir) = config_dir {
         let dir = PathBuf::from(dir);
         let accounts = data_dir().join("accounts");
-        if dir.starts_with(&accounts) && dir != accounts && dir.is_dir() {
+        if dir.is_dir() && strictly_inside(&dir, &accounts) {
             std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
         }
     }
@@ -274,4 +319,26 @@ pub async fn claude_check() -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_writes_and_inside_checks() {
+        let d = std::env::temp_dir().join(format!("gc-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let f = d.join("sub").join("a.json");
+        write_atomic(&f, b"{}").unwrap();
+        write_atomic(&f, b"[1]").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "[1]");
+        assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1, "no temp file left");
+        assert!(strictly_inside(&f, &d) && strictly_inside(&d.join("sub"), &d));
+        assert!(!strictly_inside(&d, &d), "never the folder itself");
+        assert!(!strictly_inside(&d.join("sub").join("..").join("..").join("x"), &d));
+        assert!(!strictly_inside(Path::new(r"C:\Windows"), &d));
+        assert!(valid_json("{\"a\":1}") && !valid_json("") && !valid_json("{\"a\":"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

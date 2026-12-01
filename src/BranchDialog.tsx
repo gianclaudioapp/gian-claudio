@@ -1,21 +1,20 @@
 // "Create a branch with git" from a sandbox: branch type and name, the commit
-// message (proposed by Claude), git's configuration for this commit only, and
-// whether to push and open a pull request.
+// message (proposed by Claude), the sandbox's git settings (author, signing,
+// SSH key: changed from the gear), and whether to push and open a pull request.
 import { useEffect, useState } from "react";
 import { Dialog } from "./ui";
 import { Icon } from "./icons";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { BranchDone, GitInfo, api } from "./api";
 import { t, tn } from "./i18n";
+import type { GitPrefs } from "./model";
+import { GitSettingsDialog } from "./GitSettings";
 
 export const TYPES = ["feature/", "fix/", "hotfix/", "refactor/", "chore/", "docs/", ""];
 
 export interface BranchInput {
   branch: string;
   message: string;
-  authorName: string;
-  authorEmail: string;
-  sign: boolean;
   push: string | null;
   prBase: string | null;
 }
@@ -26,22 +25,24 @@ interface Props {
   /** The branch made earlier from this sandbox: the new commit goes on top of it. */
   existing?: string;
   defaultName: string;
+  /** The sandbox's name, and its own git settings. */
+  sandboxName: string;
+  prefs: GitPrefs | null;
+  onSavePrefs: (p: GitPrefs) => void;
   /** Asks Claude for a commit message (null when summaries are off or it fails). */
   proposeMessage: () => Promise<string | null>;
   onCreate: (input: BranchInput) => Promise<BranchDone>;
   onClose: () => void;
 }
 
-export function BranchDialog({ repo, start, existing, defaultName, proposeMessage, onCreate, onClose }: Props) {
+export function BranchDialog({ repo, start, existing, defaultName, sandboxName, prefs, onSavePrefs, proposeMessage, onCreate, onClose }: Props) {
   const [info, setInfo] = useState<GitInfo | null>(null);
   const [type, setType] = useState("feature/");
   const [name, setName] = useState(defaultName);
   const [message, setMessage] = useState("");
   const [writing, setWriting] = useState(true);
-  const [author, setAuthor] = useState({ name: "", email: "" });
-  const [editAuthor, setEditAuthor] = useState(false);
+  const [settings, setSettings] = useState(false);
   const [remote, setRemote] = useState<string | null>(null);
-  const [sign, setSign] = useState(false);
   const [push, setPush] = useState(true);
   const [pr, setPr] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -51,31 +52,39 @@ export function BranchDialog({ repo, start, existing, defaultName, proposeMessag
   useEffect(() => {
     api.sandboxGitInfo(repo, start).then((i) => {
       setInfo(i);
-      setAuthor({ name: i.authorName, email: i.authorEmail });
-      setRemote(i.remotes.find((r) => r.name === "origin")?.name ?? i.remotes[0]?.name ?? null);
-      setSign(i.sign);
+      setRemote((prefs?.remote && i.remotes.some((r) => r.name === prefs.remote) ? prefs.remote : null)
+        ?? i.remotes.find((r) => r.name === "origin")?.name ?? i.remotes[0]?.name ?? null);
     }, (e) => setError(String(e)));
-    proposeMessage().then((m) => { if (m) setMessage((cur) => cur || m); }).finally(() => setWriting(false));
+    proposeMessage().then((m) => { if (m) setMessage((cur) => cur || m); }).catch(() => {}).finally(() => setWriting(false));
   }, [repo, start]);
 
   const remoteUrl = info?.remotes.find((r) => r.name === remote)?.url ?? "";
   const canPush = !!remote;
   const canPr = canPush && push && !!info?.gh && !!info.currentBranch;
   const branch = existing ?? `${type}${name.trim()}`;
-  const ready = !!info && !!message.trim() && !!author.name.trim() && !!author.email.trim() && (!!existing || !!name.trim());
+  // The sandbox's settings, else git's own.
+  const authorName = prefs?.authorName.trim() || info?.authorName || "";
+  const authorEmail = prefs?.authorEmail.trim() || info?.authorEmail || "";
+  const sign = prefs?.sign ?? info?.sign ?? false;
+  const keyName = prefs?.sshKey ? prefs.sshKey.split(/[\\/]/).pop() : null;
+  const ready = !!info && !!message.trim() && !!authorName && !!authorEmail && (!!existing || !!name.trim());
 
   async function create() {
     setBusy(true);
     setError(null);
     try {
       setDone(await onCreate({
-        branch, message, authorName: author.name.trim(), authorEmail: author.email.trim(), sign,
+        branch, message,
         push: canPush && push ? remote : null, prBase: canPr && pr ? info!.currentBranch : null,
       }));
     } catch (e) {
       setError(String(e));
     }
     setBusy(false);
+  }
+
+  if (settings) {
+    return <GitSettingsDialog dir={repo} prefs={prefs} name={sandboxName} onSave={onSavePrefs} onClose={() => setSettings(false)} />;
   }
 
   if (done) {
@@ -120,16 +129,8 @@ export function BranchDialog({ repo, start, existing, defaultName, proposeMessag
         <div className="git-cfg">
           <div className="gr">
             <span className="k">{t("Author")}</span>
-            {editAuthor ? (
-              <span className="v edit">
-                <input className="text" value={author.name} placeholder={t("Name")} onChange={(e) => setAuthor({ ...author, name: e.target.value })} />
-                <input className="text" value={author.email} placeholder="email" onChange={(e) => setAuthor({ ...author, email: e.target.value })} />
-              </span>
-            ) : (
-              <span className="v">{author.name || author.email ? `${author.name} <${author.email}>` : t("not set")}</span>
-            )}
-            {!editAuthor && info?.authorSource && <span className="src">{info.authorSource === "local" ? t("this repo") : info.authorSource === "global" ? t("global") : info.authorSource}</span>}
-            <button className="link-btn" onClick={() => setEditAuthor((v) => !v)}>{editAuthor ? t("Done") : t("Edit")}</button>
+            <span className="v">{authorName || authorEmail ? `${authorName} <${authorEmail}>` : t("not set")}</span>
+            <span className="src">{prefs?.authorName.trim() || prefs?.authorEmail.trim() ? t("this sandbox") : info?.authorSource === "local" ? t("this repo") : info?.authorSource === "global" ? t("global") : info?.authorSource ?? ""}</span>
           </div>
           <div className="gr">
             <span className="k">{t("Remote")}</span>
@@ -141,13 +142,19 @@ export function BranchDialog({ repo, start, existing, defaultName, proposeMessag
               <span className="v mono">{remote ? `${remote} · ${remoteUrl}` : t("none")}</span>
             )}
           </div>
-          <label className="gr">
+          <div className="gr">
             <span className="k">{t("Sign the commit")}</span>
             <span className="v">{sign ? t("Yes (GPG)") : t("No")}</span>
-            <input type="checkbox" checked={sign} onChange={(e) => setSign(e.target.checked)} />
-          </label>
+          </div>
+          <div className="gr">
+            <span className="k">{t("SSH key")}</span>
+            <span className="v mono">{keyName ?? t("As git (automatic)")}</span>
+          </div>
         </div>
-        <span className="hint">{t("Read from git. Changes apply to this commit only: the repo's and the global configuration don't change.")}</span>
+        <span className="hint">
+          {t("The sandbox's git settings: the repo's and the global configuration don't change.")}{" "}
+          <button className="link-btn" onClick={() => setSettings(true)}>{t("Change…")}</button>
+        </span>
       </div>
 
       <label className="check sbx-carry">
