@@ -859,6 +859,9 @@ pub struct MessageRequest {
     /// "Italian" or "English"; None: the language of the recent commits.
     #[serde(default)]
     language: Option<String>,
+    /// "S", "M" or "L" (see gitops::length_rule); None: M.
+    #[serde(default)]
+    length: Option<String>,
 }
 
 /// A commit message proposed by Claude, in the style of the repo's recent commits.
@@ -874,8 +877,9 @@ pub async fn sandbox_commit_message(req: MessageRequest) -> Result<Option<String
         let recent = git(Path::new(&req.repo), &["log", "-8", "--format=%s"]).unwrap_or_default();
         let prompt = format!(
             "Write the git commit message for the changes made in this chat. Reply with the message only: \
-             a subject line of at most 72 characters, a blank line, then a short body. No quotes, no code fences. \
+             {}. No quotes, no code fences. \
              {}:\n{recent}\n\nThe changed files:\n{stat}",
+            crate::gitops::length_rule(req.length.as_deref()),
             crate::gitops::language_rule(req.language.as_deref())
         );
         let text = crate::history::ask_session(&req.session_id, &req.cwd, req.config_dir.as_deref(), req.api_key_account.as_deref(), &req.model, &prompt);

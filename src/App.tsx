@@ -1,12 +1,18 @@
-import { MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { poll } from "./poll";
+import { Tooltips } from "./Tooltips";
+import { useChatStatus } from "./useChatStatus";
+import { useShells } from "./useShells";
+import { useStashes } from "./useStashes";
+import { useSandboxPanel } from "./useSandboxPanel";
+import { ChatHeader } from "./ChatHeader";
 import { SearchPage } from "./SearchPage";
 import { Rich } from "./ReadOnlyChat";
-import { ChatRef, UsageDonut, UsagePage } from "./Usage";
-import { AccountLimits, ContextLine, FileChange, GitState, HookStatus, SandboxSummary, ShellInfo, api } from "./api";
+import { UsagePage } from "./Usage";
+import { GitState, api } from "./api";
 import { AccountsPage } from "./AccountsPage";
 import { ContextForm, ContextInput } from "./ContextForm";
 import { HistoryPage } from "./HistoryPage";
@@ -14,22 +20,20 @@ import { Icon, IconName } from "./icons";
 import { Logo } from "./Logo";
 import { AppMenu, AppMenuGroup } from "./AppMenu";
 import { About } from "./About";
-import { ContextShells, ShellPanel } from "./ShellPanel";
+import { ShellPanel } from "./ShellPanel";
 import { SandboxDialog, SandboxInput } from "./SandboxDialog";
 import { SandboxPage } from "./SandboxPage";
 import { ChangesPanel } from "./ChangesPanel";
-import { BranchDialog, BranchInput } from "./BranchDialog";
+import { BranchDialog } from "./BranchDialog";
 import { Cooking, CookingItem } from "./Cooking";
-import { GitChip, GitUntrustedChip, type StashHooks } from "./GitChip";
 import { StashPanel } from "./StashPanel";
-import { FolderChip } from "./FolderChip";
 import { terminalActions } from "./Terminal";
-import { Account, AppState, Chat, Context, GitPrefs, HistoryEntry, commitLanguage, repoKey, newId, timeAgo, accVars, uniqueDirName, workingDir, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
+import { Account, AppState, Chat, CommitLength, Context, GitPrefs, HistoryEntry, repoKey, newId, timeAgo, accVars, uniqueDirName, workingDir, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
 import { ReadOnlyChat } from "./ReadOnlyChat";
 import { SettingsPage } from "./SettingsPage";
 import { LaunchSpec, Terminal } from "./Terminal";
-import { Confirm, ContextMenu, Dialog, Menu } from "./ui";
-import { AppUpdateState, appVersion, checkAppUpdate, installAppUpdate } from "./updates";
+import { Confirm, ContextMenu, Dialog } from "./ui";
+import { AppUpdateState, appVersion, checkAppUpdate, installAppUpdate, isBeta } from "./updates";
 import { lang, resolveLang, setLang, t, tn } from "./i18n";
 
 /*
@@ -40,7 +44,6 @@ const NEW = "new";
 const ACCOUNTS = "accounts";
 const SETTINGS = "settings";
 const SEARCH = "search";
-type HookState = "working" | "waiting" | "idle";
 /** Fallback when hooks report nothing: output within this window means Claude is working. */
 const ACTIVE_MS = 1500;
 const INSTALL_CMD = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"];
@@ -69,6 +72,8 @@ export default function App() {
   const [appUpdateAsk, setAppUpdateAsk] = useState(false);
   const [about, setAbout] = useState(false);
   const [runs, setRuns] = useState<Record<string, LaunchSpec>>({});
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
   const [aux, setAux] = useState<Record<string, AuxTab>>({});
   const [readEntries, setReadEntries] = useState<Record<string, HistoryEntry>>({});
   const [historyCounts, setHistoryCounts] = useState<Record<string, number>>({});
@@ -77,10 +82,6 @@ export default function App() {
   const [archiving, setArchiving] = useState<Record<string, boolean>>({});
   const [deleting, setDeleting] = useState<Context | null>(null);
   /** Each sandbox's changed files, its summary, and whether its "what was done" panel is open. */
-  const [sbxFiles, setSbxFiles] = useState<Record<string, FileChange[]>>({});
-  const [sbxSummary, setSbxSummary] = useState<Record<string, SandboxSummary | null>>({});
-  const [summarizing, setSummarizing] = useState<Record<string, boolean>>({});
-  const [changesOpen, setChangesOpen] = useState<Record<string, boolean>>({});
   /** Sandbox whose "create a branch" dialog is open. */
   const [branching, setBranching] = useState<Context | null>(null);
   /** Context whose chat is being detached into a sandbox (the dialog is open). */
@@ -88,23 +89,17 @@ export default function App() {
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; ctx: Context } | null>(null);
   const [query, setQuery] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [hook, setHook] = useState<Record<string, HookState>>({});
-  /** What each chat's hooks last said (tool, question, since when), for "Cooking". */
-  const [hookInfo, setHookInfo] = useState<Record<string, HookStatus>>({});
   const [cookingOpen, setCookingOpen] = useState(false);
-  const [lines, setLines] = useState<Record<string, ContextLine>>({});
-  const [limits, setLimits] = useState<Record<string, AccountLimits>>({});
   const [dropping, setDropping] = useState(false);
-  const [shells, setShells] = useState<Record<string, ContextShells>>({});
-  const [shellList, setShellList] = useState<ShellInfo[]>([]);
   /** The key above Tab as this keyboard labels it, for the terminal shortcut hint. */
   const [shellKey, setShellKey] = useState("`");
   const workRef = useRef<HTMLDivElement>(null);
   const toggleShellRef = useRef<() => void>(() => {});
-  /** The shell to focus when it appears (just opened or picked), not on a context switch. */
-  const shellFocus = useRef<string | null>(null);
+  /** For "x min ago" labels: a slow clock, so the whole app isn't redrawn twice a second. */
   const [now, setNow] = useState(Date.now());
-  const lastOutput = useRef<Record<string, number>>({});
+  /** Chats that printed something in the last ACTIVE_MS: "working" until their hooks report. */
+  const [outputting, setOutputting] = useState<Record<string, true>>({});
+  const activeTimers = useRef<Record<string, number>>({});
   const spawnedAt = useRef<Record<string, number>>({});
   const pendingPrefill = useRef<Record<string, string>>({});
   const stateRef = useRef<AppState | null>(null);
@@ -133,7 +128,7 @@ export default function App() {
       const counts = await Promise.all(s.contexts.map(async (c) => [c.id, (await api.historyList(c.dirName).catch(() => [])).length] as const));
       setHistoryCounts(Object.fromEntries(counts));
     })();
-    return poll(() => setNow(Date.now()), 500);
+    return poll(() => setNow(Date.now()), 15000);
   }, []);
 
   useEffect(() => {
@@ -163,34 +158,6 @@ export default function App() {
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   }, []);
-
-  // The open sandbox's changed files, refreshed while Claude may be working in it.
-  const openSbx = state?.contexts.find((c) => c.id === state.activeTab && c.sandbox);
-  useEffect(() => {
-    const sb = openSbx?.sandbox;
-    if (!openSbx || !sb) return;
-    const id = openSbx.id;
-    let alive = true;
-    const stop = poll(() => api.sandboxChanges(sb.root, sb.base).then((f) => alive && setSbxFiles((x) => ({ ...x, [id]: f }))), 4000);
-    return () => { alive = false; stop(); };
-  }, [openSbx?.id, openSbx?.sandbox?.base]);
-
-  // Its summary: the saved one when it still matches, else written once when the panel opens.
-  const autoSummary = useRef(new Set<string>());
-  const openSbxId = openSbx?.id ?? "";
-  useEffect(() => {
-    const sb = openSbx;
-    if (!sb?.sandbox || !changesOpen[sb.id] || sbxSummary[sb.id] !== undefined) return;
-    api.sandboxSummaryRead(sb.sandbox.meta).then((s) => {
-      const fresh = s && s.base === sb.sandbox!.base ? s : null;
-      setSbxSummary((x) => ({ ...x, [sb.id]: fresh }));
-      if (!fresh && !autoSummary.current.has(sb.id) && (sbxFiles[sb.id]?.length ?? 0) > 0) {
-        autoSummary.current.add(sb.id);
-        summarizeSandbox(sb);
-      }
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openSbxId, changesOpen[openSbxId], sbxSummary[openSbxId], sbxFiles[openSbxId]?.length]);
 
   // Ctrl+Shift+Space opens "Cooking" from anywhere (captured before the terminal).
   useEffect(() => {
@@ -232,7 +199,7 @@ export default function App() {
   /** Look for a new Gian Claudio release; at startup, offer it when there is one. */
   async function checkApp(ask: boolean) {
     setAppUpdate({ status: "checking" });
-    const r = await checkAppUpdate();
+    const r = await checkAppUpdate(stateRef.current?.settings.updateChannel ?? "stable");
     setAppUpdate(r);
     if (ask && r.status === "available") setAppUpdateAsk(true);
   }
@@ -243,11 +210,20 @@ export default function App() {
     const update = appUpdate.update;
     setAppUpdate({ status: "installing", update, percent: null });
     try {
-      await installAppUpdate(update, (percent) => setAppUpdate({ status: "installing", update, percent }));
+      await installAppUpdate((percent) => setAppUpdate({ status: "installing", update, percent }));
     } catch {
       setAppUpdate({ status: "failed" });
     }
   }
+
+  // A new update channel: look again on it (not at startup, which has its own check).
+  const channel = state?.settings.updateChannel ?? "stable";
+  const channelSeen = useRef<string | null>(null);
+  useEffect(() => {
+    if (!state) return;
+    if (channelSeen.current !== null && channelSeen.current !== channel) checkApp(false);
+    channelSeen.current = channel;
+  }, [channel, !!state]);
 
   // ---- helpers ----------------------------------------------------------------
   const update = (fn: (s: AppState) => AppState) => setState((s) => (s ? fn(s) : s));
@@ -256,9 +232,28 @@ export default function App() {
     return s.accounts.find((a) => a.id === id) ?? s.accounts[0];
   };
   const ctxById = (id: string | null) => (id ? stateRef.current?.contexts.find((c) => c.id === id) : undefined);
+  // What the running chats report: hooks (working / waiting / idle), status line, titles.
+  const { hook, hookInfo, lines, limits, forget: forgetHook } = useChatStatus({ runs, runsRef, stateRef, accountOf, ctxById, onTitle });
   // Hooks give the exact state; output activity is the fallback until they report.
   const isWorking = (id: string) =>
-    !!runs[id] && (hook[id] ? hook[id] === "working" : now - (lastOutput.current[id] ?? 0) < ACTIVE_MS);
+    !!runs[id] && (hook[id] ? hook[id] === "working" : !!outputting[id]);
+
+  /** Output from a chat: active now, quiet again ACTIVE_MS after the last output. */
+  function markActive(id: string) {
+    window.clearTimeout(activeTimers.current[id]);
+    activeTimers.current[id] = window.setTimeout(() => markQuiet(id), ACTIVE_MS);
+    setOutputting((a) => (a[id] ? a : { ...a, [id]: true }));
+  }
+  function markQuiet(id: string) {
+    window.clearTimeout(activeTimers.current[id]);
+    delete activeTimers.current[id];
+    setOutputting((a) => {
+      if (!a[id]) return a;
+      const next = { ...a };
+      delete next[id];
+      return next;
+    });
+  }
   const isWaiting = (id: string) => !!runs[id] && hook[id] === "waiting";
 
   function patchContext(id: string, patch: Partial<Context>) {
@@ -325,12 +320,8 @@ export default function App() {
     if (statusFile) args.push("--settings", statusFile);
     const env: Record<string, string> = acc.configDir ? { CLAUDE_CONFIG_DIR: acc.configDir } : {};
     spawnedAt.current[ctx.id] = Date.now();
-    delete lastOutput.current[ctx.id];
-    setHook((h) => {
-      const next = { ...h };
-      delete next[ctx.id];
-      return next;
-    });
+    markQuiet(ctx.id);
+    forgetHook(ctx.id);
     setRuns((r) => ({ ...r, [ctx.id]: { ptyId, cwd, args, env, apiKeyAccount: acc.kind === "apikey" ? acc.id : null, chat: { configDir: acc.configDir, cwd, sessionId: chat.sessionId } } }));
   }
 
@@ -429,7 +420,7 @@ export default function App() {
   }
 
   function onActivity(tabId: string) {
-    lastOutput.current[tabId] = Date.now();
+    markActive(tabId);
     const text = pendingPrefill.current[tabId];
     if (text && Date.now() - (spawnedAt.current[tabId] ?? 0) > 2500 && runs[tabId]) {
       delete pendingPrefill.current[tabId];
@@ -450,66 +441,6 @@ export default function App() {
       openContext(ctx);
     }
   }
-
-  // ---- hook status, notifications ----------------------------------------------
-  // Context fill per chat and plan limits per account, from Claude Code's status line.
-  useEffect(() => {
-    const tick = async () => {
-      const entries = Object.entries(runsRef.current).filter(([id]) => !id.startsWith("aux:"));
-      const [l, lim] = await Promise.all([
-        api.statusLineRead(entries.map(([, s]) => s.ptyId)),
-        api.accountLimitsRead((stateRef.current?.accounts ?? []).map((a) => a.id)),
-      ]);
-      const byTab: Record<string, ContextLine> = {};
-      for (const [tabId, spec] of entries) if (l[spec.ptyId]) byTab[tabId] = l[spec.ptyId];
-      setLines((old) => (JSON.stringify(old) === JSON.stringify(byTab) ? old : byTab));
-      setLimits((old) => (JSON.stringify(old) === JSON.stringify(lim) ? old : lim));
-      // Chat titles Claude Code writes in the transcript (generated, or set with /rename).
-      const naming = (stateRef.current?.contexts ?? []).filter((c) => runsRef.current[c.id] && c.chat && !c.chat.nameLocked);
-      const titles = await api.sessionTitles(naming.map((c) => ({
-        configDir: accountOf(c.accountId).configDir, cwd: workingDir(c), sessionId: c.chat!.sessionId,
-      })));
-      for (const c of naming) {
-        const title = titles[c.chat!.sessionId];
-        if (title) onTitle(c.id, title, true);
-      }
-    };
-    return poll(tick, 2000);
-  }, []);
-
-  const prevHook = useRef<Record<string, HookState>>({});
-  useEffect(() => {
-    // Always, even with the window hidden: it drives the "Claude is done" notifications.
-    return poll(async () => {
-      const entries = Object.entries(runs).filter(([id]) => !id.startsWith("aux:"));
-      if (entries.length === 0) return;
-      const read = await api.statusRead(entries.map(([, s]) => s.ptyId));
-      const next: Record<string, HookState> = {};
-      const info: Record<string, HookStatus> = {};
-      for (const [tabId, spec] of entries) {
-        const st = read[spec.ptyId]?.state as HookState | undefined;
-        if (st) next[tabId] = st;
-        if (read[spec.ptyId]) info[tabId] = read[spec.ptyId];
-      }
-      setHookInfo((h) => (JSON.stringify(h) === JSON.stringify(info) ? h : info));
-      // Notify when a chat stops working while the user is looking elsewhere.
-      for (const [tabId, st] of Object.entries(next)) {
-        const before = prevHook.current[tabId];
-        if (before === st || (st !== "idle" && st !== "waiting") || (before !== "working" && st === "idle")) continue;
-        const looking = document.hasFocus() && stateRef.current?.activeTab === tabId;
-        const ctx = ctxById(tabId);
-        if (!looking && ctx) {
-          api.notify(
-            st === "waiting" ? t("{context}: Claude is waiting for you", { context: ctx.name }) : t("{context}: Claude is done", { context: ctx.name }),
-            ctx.chat?.name ?? "",
-          );
-        }
-      }
-      prevHook.current = next;
-      setHook((h) => (JSON.stringify(h) === JSON.stringify(next) ? h : next));
-    }, 700, { always: true, now: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runs]);
 
   // Files dropped on the window go to the active chat as quoted paths.
   const activeRef = useRef<string | null>(null);
@@ -533,9 +464,6 @@ export default function App() {
       .catch(() => {});
     return () => off?.();
   }, []);
-  const runsRef = useRef(runs);
-  runsRef.current = runs;
-
   // The tray menu is built in Rust: send it the labels in the interface language.
   const uiLang = state ? resolveLang(state.settings.language) : null;
   useEffect(() => {
@@ -591,11 +519,7 @@ export default function App() {
       api.contextRemoveFiles(ctx.dirName).catch(() => {});
       stateRef.current?.contexts.filter((c) => c.sandbox?.parentId === ctx.id).forEach(deleteContext);
     }
-    setShells((all) => {
-      const next = { ...all };
-      delete next[ctx.id]; // unmounting its terminals ends the shells
-      return next;
-    });
+    dropShells(ctx.id);
     const related = (t: string) => t === ctx.id || ctxOfTab(t) === ctx.id;
     setRuns((r) => {
       const next = { ...r };
@@ -642,98 +566,29 @@ export default function App() {
     launch(sb, sb.chat!, false);
   }
 
-  /** Ask Claude for a short summary of the sandbox's changes (in a throwaway copy of its chat). */
-  async function summarizeSandbox(sb: Context) {
-    const s = stateRef.current;
-    if (!sb.sandbox?.base || !sb.chat || !s || s.settings.summaryModel === "off") return;
-    const acc = accountOf(sb.accountId);
-    setSummarizing((x) => ({ ...x, [sb.id]: true }));
-    try {
-      const sum = await api.sandboxSummary({
-        root: sb.sandbox.root, base: sb.sandbox.base, meta: sb.sandbox.meta, sessionId: sb.chat.sessionId, cwd: workingDir(sb),
-        configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null,
-        model: s.settings.summaryModel, language: lang() === "it" ? "Italian" : "English",
-      });
-      if (sum) setSbxSummary((x) => ({ ...x, [sb.id]: sum }));
-    } catch {
-      // No summary: the panel keeps offering to write it.
-    }
-    setSummarizing((x) => ({ ...x, [sb.id]: false }));
-  }
-
-  /** Bring the sandbox's changes into the context's folder; resolves with the files to fix by hand. */
-  async function applySandbox(sb: Context): Promise<string[]> {
-    const info = sb.sandbox!;
-    const parent = ctxById(info.parentId);
-    const target = info.repo ?? (parent ? workingDir(parent) : null);
-    if (!info.base || !target) throw new Error(t("The context's folder isn't available."));
-    const res = await api.sandboxApply({ root: info.root, base: info.base, meta: info.meta, target });
-    patchContext(sb.id, { sandbox: { ...info, base: res.base } });
-    setSbxSummary((x) => ({ ...x, [sb.id]: null }));
-    setSbxFiles((x) => ({ ...x, [sb.id]: [] }));
-    return res.conflicts;
-  }
-
-  /** Claude's proposal for the commit message of a sandbox's branch. */
-  async function proposeCommitMessage(sb: Context): Promise<string | null> {
-    const s = stateRef.current;
-    const info = sb.sandbox;
-    if (!info?.repo || !sb.chat || !s || s.settings.summaryModel === "off") return null;
-    const acc = accountOf(sb.accountId);
-    return api.sandboxCommitMessage({
-      root: info.root, start: info.start ?? info.base ?? "", repo: info.repo, sessionId: sb.chat.sessionId, cwd: workingDir(sb),
-      configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null, model: s.settings.summaryModel,
-      language: commitLanguage(info.gitPrefs),
-    });
-  }
-
   /** Claude's proposal for a commit message of the working folder's changes (the git chip). */
-  async function proposeGitMessage(ctx: Context, paths: string[], language: string | null): Promise<string | null> {
+  async function proposeGitMessage(ctx: Context, paths: string[], language: string | null, length: CommitLength): Promise<string | null> {
     const s = stateRef.current;
     if (!ctx.chat || !s || s.settings.summaryModel === "off") return null;
     const acc = accountOf(ctx.accountId);
     return api.gitCommitMessage({
       dir: workingDir(ctx), paths, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
       configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null, model: s.settings.summaryModel,
-      language,
+      language, length,
     });
   }
+
+  /** The length of the commit messages Claude proposes: the last one picked, everywhere. */
+  const commitLength: CommitLength = state?.settings.commitLength ?? "M";
+  const setCommitLength = (l: CommitLength) => update((s) => ({ ...s, settings: { ...s.settings, commitLength: l } }));
+
+  // ---- a sandbox's "What was done here" panel ---------------------------------------
+  const { sbxFiles, sbxSummary, summarizing, changesOpen, toggleChanges, closeChanges, summarizeSandbox, applySandbox, proposeCommitMessage, branchSandbox } =
+    useSandboxPanel({ state, stateRef, accountOf, ctxById, patchContext });
 
   // ---- stashes of the working folder (git chip and detail panel) ---------------------
-  const [stashOpen, setStashOpen] = useState<Record<string, string>>({}); // context id → stash commit
-  const [stashSumm, setStashSumm] = useState<Record<string, boolean>>({}); // stash commit → Claude is writing
-  const [stashVer, setStashVer] = useState(0);
-  const canSummarizeStash = (ctx: Context) => !!ctx.chat && stateRef.current?.settings.summaryModel !== "off";
-
-  /** Claude's title (unless the user named it) and summary of a stash, kept with it. */
-  async function summarizeStash(ctx: Context, sha: string, title: string | null) {
-    const s = stateRef.current;
-    if (!ctx.chat || !s || s.settings.summaryModel === "off") return;
-    const acc = accountOf(ctx.accountId);
-    setStashSumm((x) => ({ ...x, [sha]: true }));
-    try {
-      await api.gitStashSummarize({
-        dir: workingDir(ctx), sha, title, sessionId: ctx.chat.sessionId, cwd: workingDir(ctx),
-        configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null,
-        model: s.settings.summaryModel, language: lang() === "it" ? "Italian" : "English",
-      });
-    } catch {
-      /* no summary: the stash keeps git's name */
-    } finally {
-      setStashSumm((x) => ({ ...x, [sha]: false }));
-      setStashVer((v) => v + 1);
-    }
-  }
-
-  async function branchSandbox(sb: Context, input: BranchInput) {
-    const info = sb.sandbox!;
-    const done = await api.sandboxBranch({
-      root: info.root, repo: info.repo!, start: info.start ?? info.base ?? "", existing: info.branch ?? null, ...input,
-      prefs: { ...(info.gitPrefs ?? {}) } as GitPrefs,
-    });
-    patchContext(sb.id, { sandbox: { ...info, branch: done.branch } });
-    return done;
-  }
+  const { stashOpen, stashSumm, stashVer, canSummarizeStash, summarizeStash, openStash, closeStash, stashesChanged } =
+    useStashes(stateRef, accountOf);
 
   /** The app's git settings of a repo (the git chip), by `repoKey` of its root. */
   function saveGitPrefs(key: string, p: GitPrefs) {
@@ -741,75 +596,8 @@ export default function App() {
   }
 
   // ---- terminal panel (shells next to Claude) -------------------------------------
-
-  /** Open one more shell for the context, in its working folder, and show the panel. */
-  function addShell(ctx: Context) {
-    const info = shellList.find((s) => s.id === (ctx.shell ?? "powershell") && s.available)
-      ?? shellList.find((s) => s.id === "powershell");
-    const ptyId = `shell-${newId()}`;
-    shellFocus.current = ptyId;
-    const tab = {
-      ptyId, shellId: info?.id ?? "powershell", title: null,
-      spec: { ptyId, cwd: workingDir(ctx), args: [], env: info?.env ?? {}, program: info?.argv.length ? info.argv : ["powershell.exe", "-NoLogo"] },
-    };
-    setShells((all) => {
-      const cs = all[ctx.id] ?? { tabs: [], active: null, open: true };
-      return { ...all, [ctx.id]: { tabs: [...cs.tabs, tab], active: ptyId, open: true } };
-    });
-  }
-
-  function patchShells(ctxId: string, fn: (cs: ContextShells) => ContextShells) {
-    setShells((all) => (all[ctxId] ? { ...all, [ctxId]: fn(all[ctxId]) } : all));
-  }
-
-  /** Back to Claude's terminal when the panel goes away. */
-  function focusClaude(ctxId: string) {
-    const ptyId = runs[ctxId]?.ptyId;
-    if (ptyId) setTimeout(() => terminalActions.get(ptyId)?.focus(), 0);
-  }
-
-  /** Show or hide the panel; the first time it starts a shell. */
-  function toggleShell(ctx: Context) {
-    const cs = shells[ctx.id];
-    if (!cs || cs.tabs.length === 0) addShell(ctx);
-    else {
-      if (!cs.open) shellFocus.current = cs.active;
-      else focusClaude(ctx.id);
-      patchShells(ctx.id, (c) => ({ ...c, open: !c.open }));
-    }
-  }
-
-  function closeShell(ctxId: string, ptyId: string) {
-    if (shells[ctxId]?.tabs.length === 1 && ctxId === activeRef.current) focusClaude(ctxId);
-    patchShells(ctxId, (cs) => {
-      const tabs = cs.tabs.filter((x) => x.ptyId !== ptyId);
-      const i = cs.tabs.findIndex((x) => x.ptyId === ptyId);
-      const active = cs.active === ptyId ? (tabs[Math.min(i, tabs.length - 1)]?.ptyId ?? null) : cs.active;
-      return { tabs, active, open: cs.open && tabs.length > 0 };
-    });
-  }
-
-  /** Drag the handle between Claude and the panel. */
-  function resizeShell(e: ReactMouseEvent) {
-    e.preventDefault();
-    const box = workRef.current?.getBoundingClientRect();
-    if (!box) return;
-    const side = state!.settings.shellPanel?.side ?? "bottom";
-    const move = (ev: MouseEvent) => {
-      const size = side === "bottom"
-        ? Math.min(box.height - 150, Math.max(120, box.bottom - ev.clientY - 4))
-        : Math.min(box.width - 320, Math.max(260, box.right - ev.clientX - 4));
-      update((s) => ({ ...s, settings: { ...s.settings, shellPanel: { side, size: Math.round(size) } } }));
-    };
-    const up = () => {
-      window.removeEventListener("mousemove", move);
-      window.removeEventListener("mouseup", up);
-      document.body.classList.remove(side === "bottom" ? "resizing-row" : "resizing-col");
-    };
-    document.body.classList.add(side === "bottom" ? "resizing-row" : "resizing-col");
-    window.addEventListener("mousemove", move);
-    window.addEventListener("mouseup", up);
-  }
+  const { shells, shellList, setShellList, shellFocus, addShell, patchShells, dropShells, focusClaude, toggleShell, closeShell, resizeShell } =
+    useShells({ runs, activeRef, workRef, state, update });
 
   // ---- accounts & aux terminals -----------------------------------------------
   function openAux(id: string, tab: AuxTab, spec: Omit<LaunchSpec, "ptyId">) {
@@ -1033,6 +821,7 @@ export default function App() {
 
   return (
     <div className="app">
+      <Tooltips />
       <aside>
         <div className="brand" data-tauri-drag-region>
           <AppMenu groups={menuGroups} />
@@ -1101,6 +890,11 @@ export default function App() {
           {import.meta.env.DEV && (
             <span className="dev-badge" data-tauri-drag-region title={t("Development build")}>
               <Icon name="wrench" size={13} /><span>DEV</span>
+            </span>
+          )}
+          {!import.meta.env.DEV && isBeta(appVer) && (
+            <span className="dev-badge beta-badge" data-tauri-drag-region title={t("Beta version {version}", { version: appVer ?? "" })}>
+              <Icon name="flask" size={13} /><span>BETA</span>
             </span>
           )}
           <div className="win">
@@ -1200,16 +994,17 @@ export default function App() {
               shellOpen={shellOpen} shellHint={shellHint} onToggleShell={() => toggleShell(activeCtx)}
               shellCount={shells[activeCtx.id]?.tabs.length ?? 0}
               repo={activeCtx.sandbox ? null : repo[workingDir(activeCtx)] ?? null} repoDir={workingDir(activeCtx)} onRepoRefresh={loadRepo}
-              proposeGit={activeCtx.chat && state.settings.summaryModel !== "off" ? (paths, language) => proposeGitMessage(activeCtx, paths, language) : undefined}
+              proposeGit={activeCtx.chat && state.settings.summaryModel !== "off" ? (paths, language, length) => proposeGitMessage(activeCtx, paths, language, length) : undefined}
+              commitLength={commitLength} onCommitLength={setCommitLength}
               gitPrefs={state.gitPrefs} onSaveGitPrefs={saveGitPrefs}
               stash={{
                 summarizing: stashSumm, version: stashVer, canSummarize: canSummarizeStash(activeCtx),
                 onStashed: (sha, name) => { summarizeStash(activeCtx, sha, name || null); },
-                onOpen: (sha) => setStashOpen((x) => ({ ...x, [activeCtx.id]: sha })),
+                onOpen: (sha) => openStash(activeCtx.id, sha),
               }}
               sandboxCount={sandboxesOf(activeCtx.id).length} onSandboxes={() => openTab(`sandboxes:${activeCtx.id}`)}
               changesCount={sbxFiles[activeCtx.id]?.length ?? 0} changesOpen={!!changesOpen[activeCtx.id]}
-              onToggleChanges={() => setChangesOpen((x) => ({ ...x, [activeCtx.id]: !x[activeCtx.id] }))}
+              onToggleChanges={() => toggleChanges(activeCtx.id)}
               onDetach={() => setDetaching(activeCtx)} onOpenFolder={() => activeCtx.sandbox && api.openFolder(activeCtx.sandbox.root)} />
           )}
           {active?.startsWith("aux:") && aux[active] && (
@@ -1235,7 +1030,7 @@ export default function App() {
                 onActivity={() => onActivity(id)}
                 onTitle={(t) => onTitle(id, t)}
                 fontSize={terminalFontSize(state.settings.terminalScale)}
-                onExit={() => { delete lastOutput.current[id]; aux[id]?.onExit?.(); }} />
+                onExit={() => { markQuiet(id); aux[id]?.onExit?.(); }} />
             ))}
             {dropping && showTerms && (
               <div className="drop-hint"><Icon name="file" size={18} />{t("Drop to insert the path into the chat")}</div>
@@ -1258,7 +1053,7 @@ export default function App() {
               summary={sbxSummary[activeCtx.id] ?? null} summarizing={!!summarizing[activeCtx.id]} summaryOff={state.settings.summaryModel === "off"}
               onSummarize={() => summarizeSandbox(activeCtx)} onApply={() => applySandbox(activeCtx)}
               onOpenFolder={() => api.openFolder(activeCtx.sandbox!.root)} onDiscard={() => setDeleting(activeCtx)}
-              onClose={() => setChangesOpen((x) => ({ ...x, [activeCtx.id]: false }))}
+              onClose={() => closeChanges(activeCtx.id)}
               branch={activeCtx.sandbox.branch}
               onBranch={activeCtx.sandbox.kind === "git" && activeCtx.sandbox.repo ? () => setBranching(activeCtx) : undefined} />
           )}
@@ -1266,8 +1061,8 @@ export default function App() {
             <StashPanel key={stashOpen[activeCtx.id]} dir={workingDir(activeCtx)} sha={stashOpen[activeCtx.id]}
               summarizing={!!stashSumm[stashOpen[activeCtx.id]]} canSummarize={canSummarizeStash(activeCtx)} version={stashVer}
               onSummarize={(title) => summarizeStash(activeCtx, stashOpen[activeCtx.id], title)}
-              onChanged={() => { loadRepo(); setStashVer((v) => v + 1); }}
-              onClose={() => setStashOpen((x) => { const next = { ...x }; delete next[activeCtx.id]; return next; })} />
+              onChanged={() => { loadRepo(); stashesChanged(); }}
+              onClose={() => closeStash(activeCtx.id)} />
           )}
           </div>
 
@@ -1293,7 +1088,7 @@ export default function App() {
         ]} />
       )}
       {about && (
-        <About appVersion={appVer} claudeVersion={claudeVersion} appUpdate={appUpdate}
+        <About appVersion={appVer} claudeVersion={claudeVersion} appUpdate={appUpdate} channel={channel}
           onCheck={() => checkApp(false)} onInstall={() => { setAbout(false); installApp(); }} onClose={() => setAbout(false)} />
       )}
       {appUpdateAsk && (appUpdate.status === "available" || appUpdate.status === "installing") && (
@@ -1326,7 +1121,8 @@ export default function App() {
       )}
       {branching?.sandbox?.repo && (
         <BranchDialog repo={branching.sandbox.repo} start={branching.sandbox.start ?? branching.sandbox.base ?? "HEAD"} existing={branching.sandbox.branch}
-          defaultName={slug(branching.chat?.name ?? "") || "sandbox"} proposeMessage={() => proposeCommitMessage(branching)}
+          defaultName={slug(branching.chat?.name ?? "") || "sandbox"} proposeMessage={(l) => proposeCommitMessage(branching, l)}
+          canPropose={!!branching.chat && state.settings.summaryModel !== "off"} length={commitLength} onLength={setCommitLength}
           sandboxName={branching.chat?.name ?? branching.name} prefs={branching.sandbox.gitPrefs ?? null}
           onSavePrefs={(p) => {
             patchContext(branching.id, { sandbox: { ...branching.sandbox!, gitPrefs: p } });
@@ -1342,84 +1138,6 @@ export default function App() {
         <Confirm title={t("Delete the context?")} danger confirmLabel={t("Delete context")} onClose={() => setDeleting(null)} onConfirm={() => deleteContext(deleting)}
           text={<p>{tn("The context {name} is deleted together with its past chats; the current chat is closed. The project folders are not touched. This cannot be undone.", { name: <b>{deleting.name}</b> })}</p>} />
       )}
-    </div>
-  );
-}
-
-function ChatHeader({ ctx, working, waiting, archiving, limits, line, chatRef, onUsage, onRename, onNewChat, onHistory, historyCount, onEdit, onDelete, shellOpen, shellHint, onToggleShell, shellCount, repo, repoDir, onRepoRefresh, proposeGit, gitPrefs, onSaveGitPrefs, stash, onDetach, onOpenFolder, sandboxCount, onSandboxes, changesCount, changesOpen, onToggleChanges }: {
-  ctx: Context; working: boolean; waiting: boolean; archiving: boolean; limits: AccountLimits | null; line: ContextLine | null; chatRef: ChatRef | null; onUsage: () => void;
-  onRename: (name: string) => void; onNewChat: () => void; onHistory: () => void; historyCount: number; onEdit: () => void; onDelete: () => void;
-  shellOpen: boolean; shellHint: string; onToggleShell: () => void; shellCount: number;
-  repo: GitState | null; repoDir: string; onRepoRefresh: () => void; proposeGit?: (paths: string[], language: string | null) => Promise<string | null>; stash: StashHooks;
-  gitPrefs: Record<string, GitPrefs>; onSaveGitPrefs: (key: string, p: GitPrefs) => void;
-  onDetach: () => void; onOpenFolder: () => void; sandboxCount: number; onSandboxes: () => void;
-  changesCount: number; changesOpen: boolean; onToggleChanges: () => void;
-}) {
-  const sbx = ctx.sandbox;
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const title = ctx.chat?.name ?? ctx.name;
-
-  // Escape cancels: the blur that may follow must not save the draft.
-  const cancelled = useRef(false);
-  function commit() {
-    if (!cancelled.current && draft.trim()) onRename(draft.trim());
-    cancelled.current = false;
-    setEditing(false);
-  }
-
-  return (
-    <div className="chat-head">
-      {editing ? (
-        <input className="name-input" autoFocus value={draft} onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); if (e.key === "Escape") { cancelled.current = true; setEditing(false); } }} />
-      ) : (
-        <>
-          <h1>{title}</h1>
-          <button className="icon-btn" title={t("Rename chat")} onClick={() => { cancelled.current = false; setDraft(title); setEditing(true); }}><Icon name="pen" size={14} /></button>
-        </>
-      )}
-      {sbx && (
-        <button className="chip sbx" title={t("Open the folder: {path}", { path: sbx.root })} onClick={() => api.openFolder(sbx.root)}>
-          <Icon name="box" size={13} />{t("Sandbox · from {chat}", { chat: sbx.origin })}
-        </button>
-      )}
-      {!sbx && ctx.folders.length > 0 && (
-        <>
-          <FolderChip folders={ctx.folders.map((f) => f.path)} working={ctx.workingIndex} />
-          {repo?.repo && <GitChip key={repoDir} status={repo.repo} dir={repoDir} onRefresh={onRepoRefresh} working={working} proposeMessage={proposeGit} stash={stash} prefs={gitPrefs} onSavePrefs={onSaveGitPrefs} />}
-          {repo?.untrusted && <GitUntrustedChip path={repo.untrusted} onTrusted={onRepoRefresh} />}
-        </>
-      )}
-      <div className="right">
-        {archiving && <span className="why">{t("Saving the previous chat to the history…")}</span>}
-        {waiting && <span className="why waiting-label"><span className="dot waiting" />{t("Claude is waiting for your answer")}</span>}
-        <UsageDonut limits={limits} line={line} chat={chatRef} onOpenUsage={onUsage} />
-        {!sbx && (
-          <button className="btn icon" disabled={!ctx.chat} title={t("Detach into a Sandbox")} aria-label={t("Detach into a Sandbox")} onClick={onDetach}><Icon name="detach" /></button>
-        )}
-        {sbx && (
-          <button className={`btn icon has-badge${changesOpen ? " on" : ""}`} title={t("What was done here")} aria-pressed={changesOpen} onClick={onToggleChanges}>
-            <Icon name="changes" />{changesCount > 0 && <span className="badge">{changesCount}</span>}
-          </button>
-        )}
-        <button className={`btn icon has-badge${shellOpen ? " on" : ""}`} aria-pressed={shellOpen} onClick={onToggleShell}
-          title={shellCount > 0 ? `${t("Terminal")} (${shellHint}) · ${t("Open terminals: {n}", { n: shellCount })}` : `${t("Terminal")} (${shellHint})`}>
-          <Icon name="terminal" />{shellCount > 0 && <span className="badge shells">{shellCount}</span>}
-        </button>
-        {!sbx && (
-          <button className="btn pri icon" disabled={working} title={working ? t("Available when Claude is done") : t("New chat")} aria-label={t("New chat")} onClick={onNewChat}><Icon name="plus" /></button>
-        )}
-        <Menu items={sbx ? [
-          { label: t("Open folder"), icon: "folder", onClick: onOpenFolder },
-          { label: t("Throw away the sandbox…"), icon: "trash", danger: true, onClick: onDelete },
-        ] : [
-          { label: t("Past chats ({n})", { n: historyCount }), icon: "clock", onClick: onHistory },
-          { label: t("Sandboxes ({n})", { n: sandboxCount }), icon: "box", onClick: onSandboxes },
-          { label: t("Edit context"), icon: "pen", onClick: onEdit },
-          { label: t("Delete context"), icon: "trash", danger: true, onClick: onDelete },
-        ]} />
-      </div>
     </div>
   );
 }

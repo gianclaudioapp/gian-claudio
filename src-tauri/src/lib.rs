@@ -1,3 +1,4 @@
+mod appupdate;
 mod clipboard;
 mod gitinfo;
 mod gitops;
@@ -37,6 +38,7 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .manage(pty::PtyState::default())
+        .manage(appupdate::PendingUpdate::default())
         .setup(|app| {
             history::migrate_legacy_layout();
             status::prune_status_files();
@@ -129,6 +131,8 @@ pub fn run() {
             gitops::git_pull,
             gitops::git_fetch,
             gitops::git_defaults,
+            appupdate::app_update_check,
+            appupdate::app_update_install,
             gitops::git_test_remote,
             gitops::git_stash_list,
             gitops::git_stash_push,

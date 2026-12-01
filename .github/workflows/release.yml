@@ -60,4 +60,5 @@ jobs:
           releaseBody: |
             See [CHANGELOG.md](https://github.com/gianclaudioapp/gian-claudio/blob/main/CHANGELOG.md) for what changed.
           releaseDraft: true
-          prerelease: false
+          # A tag with a "-" (v0.3.2-beta.1) is a beta: a pre-release, offered only on the beta channel.
+          prerelease: ${{ contains(github.ref_name, '-') }}

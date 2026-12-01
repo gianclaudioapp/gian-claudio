@@ -7,7 +7,7 @@ import { Icon } from "./icons";
 import { Logo } from "./Logo";
 import { t } from "./i18n";
 import { versionNumber } from "./model";
-import type { AppUpdateState } from "./updates";
+import { isBeta, type AppUpdateState, type UpdateChannel } from "./updates";
 
 const REPO = "https://github.com/gianclaudioapp/gian-claudio";
 
@@ -16,12 +16,13 @@ interface Props {
   /** undefined while checking, null when Claude Code isn't installed. */
   claudeVersion: string | null | undefined;
   appUpdate: AppUpdateState;
+  channel: UpdateChannel;
   onCheck: () => void;
   onInstall: () => void;
   onClose: () => void;
 }
 
-export function About({ appVersion, claudeVersion, appUpdate, onCheck, onInstall, onClose }: Props) {
+export function About({ appVersion, claudeVersion, appUpdate, channel, onCheck, onInstall, onClose }: Props) {
   // Nothing checked yet (dev builds skip the startup check): check now.
   useEffect(() => {
     if (appUpdate.status === "idle") onCheck();
@@ -42,11 +43,12 @@ export function About({ appVersion, claudeVersion, appUpdate, onCheck, onInstall
         <Logo height={56} />
         <h2>Gian Claudio</h2>
         <dl>
-          <div><dt>{t("Version")}</dt><dd>{appVersion ?? "—"}</dd></div>
+          <div><dt>{t("Version")}</dt><dd>{appVersion ?? "—"}{isBeta(appVersion) && <span className="beta-tag">BETA</span>}</dd></div>
           <div>
             <dt>Claude Code</dt>
             <dd>{claudeVersion === undefined ? t("Checking…") : claudeVersion ? versionNumber(claudeVersion) : t("Not installed")}</dd>
           </div>
+          <div><dt>{t("Update channel")}</dt><dd>{channel === "beta" ? t("Beta") : t("Stable")}</dd></div>
           <div><dt>{t("Updates")}</dt><dd className="about-st"><UpdateStatus state={appUpdate} /></dd></div>
         </dl>
         {appUpdate.status === "available"

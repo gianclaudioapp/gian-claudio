@@ -89,7 +89,7 @@ export const api = {
   sandboxFork: (configDir: string | null, original: string, parentSession: string, work: string, session: string) =>
     invoke<boolean>("sandbox_fork", { configDir, original, parentSession, work, session }).catch(() => false),
   sandboxGitInfo: (repo: string, start: string) => invoke<GitInfo>("sandbox_git_info", { repo, start }),
-  sandboxCommitMessage: (req: { root: string; start: string; repo: string; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null }) =>
+  sandboxCommitMessage: (req: { root: string; start: string; repo: string; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null; length: string }) =>
     invoke<string | null>("sandbox_commit_message", { req }).catch(() => null),
   sandboxBranch: (req: {
     root: string; repo: string; start: string; existing: string | null; branch: string; message: string;
@@ -101,7 +101,7 @@ export const api = {
   // Git actions on a working folder (gitops.rs). They reject with git's message.
   gitCommit: (req: { dir: string; paths: string[]; message: string; prefs: GitPrefs | null; push: boolean }) =>
     invoke<CommitDone>("git_commit", { req: { ...req, prefs: req.prefs ?? undefined } }),
-  gitCommitMessage: (req: { dir: string; paths: string[]; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null }) =>
+  gitCommitMessage: (req: { dir: string; paths: string[]; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null; length: string }) =>
     invoke<string | null>("git_commit_message", { req }).catch(() => null),
   gitPush: (dir: string, prefs: GitPrefs | null) => invoke("git_push", { dir, prefs }),
   gitPull: (dir: string, prefs: GitPrefs | null) => invoke("git_pull", { dir, prefs }),

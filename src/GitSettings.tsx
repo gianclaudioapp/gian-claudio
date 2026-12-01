@@ -8,7 +8,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Icon } from "./icons";
 import { Dialog } from "./ui";
 import { api, type GitDefaults } from "./api";
-import { GIT_PREFS_DEFAULT, type GitPrefs } from "./model";
+import { GIT_PREFS_DEFAULT, type CommitLength, type GitPrefs } from "./model";
 import { t } from "./i18n";
 
 const PICK = "\u0000pick";
@@ -26,6 +26,23 @@ export function explainRemote(err: string, key: string | null): string | null {
   if (/passphrase|bad permissions|load key/i.test(err)) return t("ssh can't use this key without a passphrase: load it into ssh-agent (ssh-add), or pick another key.");
   if (/authentication failed|could not read username|403/i.test(err)) return t("The remote refused the credentials: sign in again with git's credential manager.");
   return null;
+}
+
+/** S / M / L next to "Propose": how long the next message Claude proposes is. */
+export function LengthPicker({ value, onChange }: { value: CommitLength; onChange: (l: CommitLength) => void }) {
+  const tips: Record<CommitLength, string> = {
+    S: t("S · Short: the subject only"),
+    M: t("M · Medium: subject and a short body"),
+    L: t("L · Long: subject and a detailed body"),
+  };
+  return (
+    <span className="len-pick" role="radiogroup" aria-label={t("Length of the proposed message")}>
+      {(["S", "M", "L"] as const).map((l) => (
+        <button key={l} type="button" role="radio" aria-checked={value === l} className={value === l ? "on" : ""}
+          title={tips[l]} onClick={() => onChange(l)}>{l}</button>
+      ))}
+    </span>
+  );
 }
 
 /** The form, without its frame: used in the git chip's popup and in the sandbox's dialog. */

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { isBeta } from "./updates";
 import { api } from "./api";
 import type { AppUpdateState } from "./updates";
 import { Icon } from "./icons";
@@ -134,6 +135,7 @@ export function SettingsPage({ settings, dataDir, claudeVersion, claudeLatest, o
             <div className="set-ctl col">
               <div className="set-line">
                 <span className="st ok"><span className="sdot" />{appVersion ? t("Version {version}", { version: appVersion }) : "—"}</span>
+                {isBeta(appVersion) && <span className="beta-tag">BETA</span>}
                 <button className="btn" disabled={appUpdate.status === "checking" || appUpdate.status === "installing"} onClick={onCheckAppUpdate}>
                   <Icon name="refresh" size={14} />{t("Check for updates")}
                 </button>
@@ -150,6 +152,20 @@ export function SettingsPage({ settings, dataDir, claudeVersion, claudeLatest, o
               {appUpdate.status === "installing" && (
                 <span className="hint">{appUpdate.percent === null ? t("Downloading the update…") : t("Downloading the update… {n}%", { n: Math.round(appUpdate.percent) })}</span>
               )}
+            </div>
+          </section>
+          <section className="set-row">
+            <div><h2>{t("Updates")}</h2><p>{t("The versions of Gian Claudio you are offered.")}</p></div>
+            <div className="set-ctl col">
+              <div className="seg" role="radiogroup" aria-label={t("Updates")}>
+                {(["stable", "beta"] as const).map((c) => (
+                  <button key={c} role="radio" aria-checked={(settings.updateChannel ?? "stable") === c} className={(settings.updateChannel ?? "stable") === c ? "on" : ""}
+                    onClick={() => onChange({ ...settings, updateChannel: c })}>{c === "beta" ? t("Beta") : t("Stable")}</button>
+                ))}
+              </div>
+              <span className="hint">{settings.updateChannel === "beta"
+                ? t("You also get the test versions, as soon as they are out: they may have some rough edges. Stable versions arrive anyway.")
+                : t("Only the stable versions. Choose Beta to try the new ones first.")}</span>
             </div>
           </section>
           <section className="set-row">

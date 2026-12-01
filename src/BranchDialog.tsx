@@ -7,8 +7,8 @@ import { Icon } from "./icons";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { BranchDone, GitInfo, api } from "./api";
 import { t, tn } from "./i18n";
-import type { GitPrefs } from "./model";
-import { GitSettingsDialog } from "./GitSettings";
+import type { CommitLength, GitPrefs } from "./model";
+import { GitSettingsDialog, LengthPicker } from "./GitSettings";
 
 export const TYPES = ["feature/", "fix/", "hotfix/", "refactor/", "chore/", "docs/", ""];
 
@@ -30,17 +30,22 @@ interface Props {
   prefs: GitPrefs | null;
   onSavePrefs: (p: GitPrefs) => void;
   /** Asks Claude for a commit message (null when summaries are off or it fails). */
-  proposeMessage: () => Promise<string | null>;
+  proposeMessage: (length: CommitLength) => Promise<string | null>;
+  /** Claude can propose messages (a chat, and summaries on). */
+  canPropose: boolean;
+  /** Length of the proposed messages (S, M, L), remembered by the app. */
+  length: CommitLength;
+  onLength: (l: CommitLength) => void;
   onCreate: (input: BranchInput) => Promise<BranchDone>;
   onClose: () => void;
 }
 
-export function BranchDialog({ repo, start, existing, defaultName, sandboxName, prefs, onSavePrefs, proposeMessage, onCreate, onClose }: Props) {
+export function BranchDialog({ repo, start, existing, defaultName, sandboxName, prefs, onSavePrefs, proposeMessage, canPropose, length, onLength, onCreate, onClose }: Props) {
   const [info, setInfo] = useState<GitInfo | null>(null);
   const [type, setType] = useState("feature/");
   const [name, setName] = useState(defaultName);
   const [message, setMessage] = useState("");
-  const [writing, setWriting] = useState(true);
+  const [writing, setWriting] = useState(canPropose);
   const [settings, setSettings] = useState(false);
   const [remote, setRemote] = useState<string | null>(null);
   const [push, setPush] = useState(true);
@@ -55,8 +60,17 @@ export function BranchDialog({ repo, start, existing, defaultName, sandboxName, 
       setRemote((prefs?.remote && i.remotes.some((r) => r.name === prefs.remote) ? prefs.remote : null)
         ?? i.remotes.find((r) => r.name === "origin")?.name ?? i.remotes[0]?.name ?? null);
     }, (e) => setError(String(e)));
-    proposeMessage().then((m) => { if (m) setMessage((cur) => cur || m); }).catch(() => {}).finally(() => setWriting(false));
+    if (canPropose) proposeMessage(length).then((m) => { if (m) setMessage((cur) => cur || m); }).catch(() => {}).finally(() => setWriting(false));
   }, [repo, start]);
+
+  /** Propose again (another length, or a fresh take): replaces the message. */
+  async function propose() {
+    setWriting(true);
+    const m = await proposeMessage(length).catch(() => null);
+    setWriting(false);
+    if (m) setMessage(m);
+    else setError(t("Claude couldn't propose a message."));
+  }
 
   const remoteUrl = info?.remotes.find((r) => r.name === remote)?.url ?? "";
   const canPush = !!remote;
@@ -119,7 +133,17 @@ export function BranchDialog({ repo, start, existing, defaultName, sandboxName, 
       )}
 
       <div className="fld">
-        <label className="lbl" htmlFor="br-msg">{t("Commit message")}</label>
+        <div className="lbl-row">
+          <label className="lbl" htmlFor="br-msg">{t("Commit message")}</label>
+          {canPropose && (
+            <span className="len-row">
+              <LengthPicker value={length} onChange={onLength} />
+              <button className="btn sm" disabled={writing} onClick={propose}>
+                <Icon name="sparkle" size={14} />{writing ? t("Claude is writing…") : t("Propose")}
+              </button>
+            </span>
+          )}
+        </div>
         <textarea id="br-msg" className="text area" rows={4} value={message} onChange={(e) => setMessage(e.target.value)}
           placeholder={writing ? t("Claude is writing the message…") : t("Subject, blank line, details")} />
       </div>

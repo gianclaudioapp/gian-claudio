@@ -68,6 +68,9 @@ export interface GitPrefs {
   commitLang: "recent" | "it" | "en";
 }
 
+/** S: the subject only; M: subject and a short body; L: subject and a detailed body. */
+export type CommitLength = "S" | "M" | "L";
+
 export const GIT_PREFS_DEFAULT: GitPrefs = { authorName: "", authorEmail: "", sign: null, sshKey: null, remote: null, commitLang: "recent" };
 
 /** Key of a repo's settings: its root, case and slashes aside (Windows paths). */
@@ -117,6 +120,10 @@ export interface Settings {
   shellPanel?: { side: "bottom" | "right"; size: number };
   /** Interface language; "system" follows Windows (English when not Italian). */
   language: LangSetting;
+  /** Which versions of the app are offered: stable ones only (default), or betas too. */
+  updateChannel?: "stable" | "beta";
+  /** Length of the commit messages Claude proposes, last picked (S, M, L); M when unset. */
+  commitLength?: CommitLength;
   /** Bumped when a default changes, to migrate older state files. */
   version: number;
 }

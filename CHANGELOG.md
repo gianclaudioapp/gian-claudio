@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.2-beta.1] - 2026-12-01 · Polish & Performance
+
+### Added
+- A beta channel for the app's updates: Settings → Updates, Stable or Beta. With Beta you are also offered the test versions as soon as they are out (published as GitHub pre-releases), and stable versions still arrive. A beta version shows a BETA badge at the top right (like DEV in development builds) and a label in About and Settings.
+- The length of the commit message Claude proposes: S (the subject only), M (subject and a short body) or L (subject and a detailed body), next to "Propose" in the git chip's commit and in a sandbox's branch dialog, which now has "Propose" too. The last choice is remembered.
+
+### Changed
+- Tooltips are drawn by the app, in its own style and inside the window, instead of Windows' ones; they show sooner, and with the keyboard too.
+- The app redraws far less often: the clock behind "x min ago" ticks every 15 seconds instead of twice a second, and a chat's "working" state follows its output directly.
+
+### Fixed
+- The submenus of the ⋯ menu (File, Edit, Help) opened cut off.
+
 ## [0.3.1] - 2026-12-01 · Stability & Performance
 
 A stability release: fixes for data loss, freezes and rough edges found in a review of the whole app, plus git settings per repository.

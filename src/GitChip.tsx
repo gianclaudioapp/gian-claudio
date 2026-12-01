@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./icons";
 import { t, tn } from "./i18n";
 import { api, type BranchEntry, type GitDefaults, type RepoFile, type RepoStatus, type StashEntry } from "./api";
-import { commitLanguage, repoKey, slug, timeAgo, type GitPrefs } from "./model";
+import { commitLanguage, repoKey, slug, timeAgo, type CommitLength, type GitPrefs } from "./model";
 import { TYPES } from "./BranchDialog";
-import { GitSettingsForm, explainRemote } from "./GitSettings";
+import { GitSettingsForm, LengthPicker, explainRemote } from "./GitSettings";
 import { useEscape } from "./escape";
 import { keepInside } from "./ui";
 
@@ -17,7 +17,10 @@ interface Props {
   /** Claude is working in this chat: actions that change the files wait for it. */
   working: boolean;
   /** Asks Claude for a commit message for these paths, in a language (null: as the recent commits); absent when summaries are off. */
-  proposeMessage?: (paths: string[], language: string | null) => Promise<string | null>;
+  proposeMessage?: (paths: string[], language: string | null, length: CommitLength) => Promise<string | null>;
+  /** Length of the proposed messages (S, M, L), remembered by the app. */
+  length: CommitLength;
+  onLength: (l: CommitLength) => void;
   stash?: StashHooks;
   /** The app's git settings of each repo, by `repoKey` of its root. */
   prefs: Record<string, GitPrefs>;
@@ -114,7 +117,7 @@ function failure(title: string, e: unknown): Result {
 const commitPaths = (files: RepoFile[]) => files.flatMap((f) => (f.orig ? [f.path, f.orig] : [f.path]));
 
 /** Branch and uncommitted changes of the working folder; the popup lists the files and runs git's everyday actions. */
-export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash, prefs: allPrefs, onSavePrefs }: Props) {
+export function GitChip({ status, dir, onRefresh, working, proposeMessage, length, onLength, stash, prefs: allPrefs, onSavePrefs }: Props) {
   const [view, setView] = useState<View>("status");
   const escape = useRef<() => boolean>(() => false);
   escape.current = () => {
@@ -267,7 +270,7 @@ export function GitChip({ status, dir, onRefresh, working, proposeMessage, stash
           {view === "commit" && (
             <CommitView head={head} status={status} dir={dir} draft={draft} setDraft={setDraft} excluded={excluded} setExcluded={setExcluded}
               defaults={defaults} prefs={prefs} onSettings={() => setView("settings")}
-              proposeMessage={proposeMessage} onDone={(r) => { setDraft(""); setExcluded(new Set()); done(r); }} onCancel={() => setView("status")} />
+              proposeMessage={proposeMessage} length={length} onLength={onLength} onDone={(r) => { setDraft(""); setExcluded(new Set()); done(r); }} onCancel={() => setView("status")} />
           )}
           {view === "stash" && <StashView head={head} status={status} dir={dir} hooks={stash} onChanged={onRefresh} onClose={() => setOpen(false)} />}
           {view === "branch" && <BranchView head={head} status={status} dir={dir} onDone={done} />}
@@ -312,12 +315,14 @@ type Head = (icon: IconName, title: React.ReactNode) => React.ReactNode;
 
 // ---- Commit --------------------------------------------------------------------------
 
-function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded, defaults, prefs, onSettings, proposeMessage, onDone, onCancel }: {
+function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded, defaults, prefs, onSettings, proposeMessage, length, onLength, onDone, onCancel }: {
   head: Head; status: RepoStatus; dir: string;
   draft: string; setDraft: (s: string) => void;
   excluded: Set<string>; setExcluded: (s: Set<string>) => void;
   defaults: GitDefaults | null; prefs: GitPrefs | null; onSettings: () => void;
-  proposeMessage?: (paths: string[], language: string | null) => Promise<string | null>;
+  proposeMessage?: (paths: string[], language: string | null, length: CommitLength) => Promise<string | null>;
+  length: CommitLength;
+  onLength: (l: CommitLength) => void;
   onDone: (r: Result) => void;
   onCancel: () => void;
 }) {
@@ -344,7 +349,7 @@ function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded,
     if (!proposeMessage) return;
     setWriting(true);
     setError(null);
-    const m = await proposeMessage(commitPaths(picked), commitLanguage(prefs)).catch(() => null);
+    const m = await proposeMessage(commitPaths(picked), commitLanguage(prefs), length).catch(() => null);
     setWriting(false);
     if (m) setDraft(m);
     else setError(t("Claude couldn't propose a message."));
@@ -394,9 +399,12 @@ function CommitView({ head, status, dir, draft, setDraft, excluded, setExcluded,
         <div className="git-lbl">
           <label htmlFor="git-msg">{t("Message")}</label>
           {proposeMessage && (
-            <button className="btn sm r" disabled={writing || picked.length === 0} onClick={propose}>
-              <Icon name="sparkle" size={14} />{writing ? t("Claude is writing…") : t("Propose")}
-            </button>
+            <span className="r len-row">
+              <LengthPicker value={length} onChange={onLength} />
+              <button className="btn sm" disabled={writing || picked.length === 0} onClick={propose}>
+                <Icon name="sparkle" size={14} />{writing ? t("Claude is writing…") : t("Propose")}
+              </button>
+            </span>
           )}
         </div>
         <textarea id="git-msg" className="text area" rows={4} value={draft} autoFocus

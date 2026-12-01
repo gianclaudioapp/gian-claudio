@@ -200,6 +200,20 @@ pub struct MessageRequest {
     /// "Italian" or "English"; None: the language of the recent commits.
     #[serde(default)]
     language: Option<String>,
+    /// "S", "M" or "L" (see `length_rule`); None: M.
+    #[serde(default)]
+    length: Option<String>,
+}
+
+/// The shape of a proposed commit message: "S" the subject only, "L" a subject and a
+/// detailed body, anything else (M) a subject and a short body.
+pub fn length_rule(length: Option<&str>) -> &'static str {
+    match length {
+        Some("S") => "the subject line only, at most 72 characters, with no body",
+        Some("L") => "a subject line of at most 72 characters, a blank line, then a detailed body: what changed and why, \
+                      grouped by area, with a short list when several things changed",
+        _ => "a subject line of at most 72 characters, a blank line, then a short body of 2 or 3 lines",
+    }
 }
 
 /// What to ask about the language of a proposed commit message.
@@ -232,8 +246,9 @@ pub async fn git_commit_message(req: MessageRequest) -> Result<Option<String>, S
         let recent = git(dir, &["log", "-8", "--format=%s"]).unwrap_or_default();
         let prompt = format!(
             "Write the git commit message for these changes, made in this chat. Reply with the message only: \
-             a subject line of at most 72 characters, a blank line, then a short body. No quotes, no code fences. \
+             {}. No quotes, no code fences. \
              {}:\n{recent}\n\nThe changed files:\n{stat}",
+            length_rule(req.length.as_deref()),
             language_rule(req.language.as_deref())
         );
         let text = crate::history::ask_session(&req.session_id, &req.cwd, req.config_dir.as_deref(), req.api_key_account.as_deref(), &req.model, &prompt);
