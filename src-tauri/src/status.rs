@@ -325,7 +325,15 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                if crate::edit::UNSAVED.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Files with unsaved edits: show the window, the page asks first.
+                    show_main(app);
+                    let _ = tauri::Emitter::emit(app, "quit-requested", ());
+                } else {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -351,9 +359,9 @@ pub fn setup_shortcut(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyG);
     app.handle().plugin(
         tauri_plugin_global_shortcut::Builder::new()
-            .with_handler(move |app, sc, event| {
-                if sc == &shortcut
-                    && event.state() == ShortcutState::Pressed
+            // Only one shortcut is registered: the one in the settings (or the default).
+            .with_handler(move |app, _sc, event| {
+                if event.state() == ShortcutState::Pressed
                     && let Some(w) = app.get_webview_window("main")
                 {
                     if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
@@ -370,9 +378,35 @@ pub fn setup_shortcut(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// The global shortcut changed in the settings ("Ctrl+Alt+KeyG"): registered in
+/// place of the old one. An error when another program owns it.
+#[tauri::command]
+pub fn global_hotkey_set(app: tauri::AppHandle, combo: String) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+    if store::DEV {
+        return Ok(());
+    }
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    // None: the app can't be called from outside.
+    if combo.is_empty() {
+        return Ok(());
+    }
+    let sc: Shortcut = combo.replace("Ctrl", "Control").parse().map_err(|e| format!("{e}"))?;
+    gs.register(sc).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_keys_parse() {
+        use tauri_plugin_global_shortcut::Shortcut;
+        for c in ["Ctrl+Alt+KeyG", "Ctrl+Backquote", "F11", "Ctrl+Shift+Space", "Alt+Shift+KeyF", "Ctrl+Alt+Digit5"] {
+            assert!(c.replace("Ctrl", "Control").parse::<Shortcut>().is_ok(), "{c}");
+        }
+    }
 
     #[test]
     fn tool_details_are_short_and_relative() {

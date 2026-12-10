@@ -292,8 +292,15 @@ pub(crate) fn ask_session(session_id: &str, cwd: &str, config_dir: Option<&str>,
     if model == "off" {
         return None;
     }
+    ask_claude(&["--resume", session_id, "--fork-session"], cwd, config_dir, api_key_account, model, prompt)
+}
+
+/// Ask Claude once, in print mode, outside any chat (`extra` adds arguments,
+/// e.g. the session to fork). Nothing is saved; stopped after 4 minutes.
+pub(crate) fn ask_claude(extra: &[&str], cwd: &str, config_dir: Option<&str>, api_key_account: Option<&str>, model: &str, prompt: &str) -> Option<String> {
     let mut cmd = store::claude_std_command();
-    cmd.args(["-p", "--resume", session_id, "--fork-session", "--no-session-persistence"])
+    cmd.args(["-p", "--no-session-persistence"])
+        .args(extra)
         .args(["--model", model, "--output-format", "text"])
         .current_dir(cwd)
         .stdin(Stdio::piped())

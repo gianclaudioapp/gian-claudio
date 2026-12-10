@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { FileChange, api } from "./api";
 import { Icon } from "./icons";
 import { Menu } from "./ui";
+import { diffOnCtrlRight, joinPath, openFile } from "./files";
 import { t } from "./i18n";
 
 interface Props {
@@ -120,7 +121,8 @@ export function ChangesPanel({ files, root, base, summary, summarizing, summaryO
                 {list.map((f) => {
                   const [dir, name] = splitPath(f.path);
                   return (
-                    <button key={f.path} className={`chg-file${f.path === shown ? " on" : ""}`} onClick={() => setPicked(f.path)} title={f.path}>
+                    <button key={f.path} className={`chg-file${f.path === shown ? " on" : ""}`} onClick={() => setPicked(f.path)} title={f.path}
+                      onContextMenu={(e) => f.status !== "D" && diffOnCtrlRight(e, joinPath(root, f.path))}>
                       <span className={`chg-k ${status}`}>{status}</span>
                       <span className="chg-path"><i>{dir}</i>{name}</span>
                       <span className="chg-n">
@@ -139,6 +141,17 @@ export function ChangesPanel({ files, root, base, summary, summarizing, summaryO
 
       {count > 0 && (
         <div className="chg-diff">
+          {shown && files?.find((f) => f.path === shown)?.status !== "D" && (
+            <div className="chg-diff-h">
+              <span>{shown}</span>
+              <button className="btn sm icon" title={t("Differences in the editor (Ctrl+right click on a file)")} onClick={() => openFile(joinPath(root, shown), { diff: true })}>
+                <Icon name="diff" size={13} />
+              </button>
+              <button className="btn sm" title={t("Open the file of the sandbox")} onClick={() => openFile(joinPath(root, shown))}>
+                <Icon name="arrowUpRight" size={13} />{t("Open file")}
+              </button>
+            </div>
+          )}
           {shown && diff === "" && <p className="chg-note">{t("No preview for this file.")}</p>}
           {diffLines.map((l, i) => (
             <div key={i} className={l.startsWith("@@") ? "hh" : l.startsWith("+") ? "ad" : l.startsWith("-") ? "rm" : ""}>{l || " "}</div>

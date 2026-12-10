@@ -39,6 +39,9 @@ impl GitPrefs {
         }
         if let Some(sign) = self.sign {
             out.extend(["-c".to_string(), format!("commit.gpgsign={sign}")]);
+            if !sign {
+                out.extend(["-c".to_string(), "tag.gpgsign=false".to_string()]);
+            }
         }
         out
     }
@@ -55,7 +58,7 @@ impl GitPrefs {
 }
 
 /// Run git in `dir`; trimmed stdout on success, git's message as the error.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_with(dir, &GitPrefs::default(), args)
 }
 
@@ -101,7 +104,7 @@ fn command(dir: &Path, prefs: &GitPrefs, args: &[&str]) -> Command {
     cmd
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
@@ -110,7 +113,7 @@ fn has_upstream(dir: &Path) -> bool {
 }
 
 /// The remote to use: the one picked in the settings, else origin, else the first.
-fn pick_remote(dir: &Path, prefs: &GitPrefs) -> Result<String, String> {
+pub(crate) fn pick_remote(dir: &Path, prefs: &GitPrefs) -> Result<String, String> {
     let list = git(dir, &["remote"])?;
     let names: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
     if let Some(r) = prefs.remote.as_deref().filter(|r| names.contains(r)) {
@@ -120,12 +123,32 @@ fn pick_remote(dir: &Path, prefs: &GitPrefs) -> Result<String, String> {
 }
 
 /// Push the current branch: to its upstream, or to the settings' remote (setting the upstream).
-fn push(dir: &Path, prefs: &GitPrefs) -> Result<(), String> {
-    if has_upstream(dir) {
-        return git_remote(dir, prefs, &["push"]).map(drop);
+/// With `--follow-tags`: the new annotated tags of the commits sent go too. Returns those tags.
+fn push(dir: &Path, prefs: &GitPrefs) -> Result<Vec<String>, String> {
+    let remote;
+    let args: Vec<&str> = if has_upstream(dir) {
+        vec!["push", "--follow-tags"]
+    } else {
+        remote = pick_remote(dir, prefs)?;
+        vec!["push", "--follow-tags", "-u", &remote, "HEAD"]
+    };
+    let out = run_for(&mut command(dir, prefs, &args), REMOTE_LIMIT)?;
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        let e = err.trim();
+        return Err(if e.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { e.to_string() });
     }
-    let remote = pick_remote(dir, prefs)?;
-    git_remote(dir, prefs, &["push", "-u", &remote, "HEAD"]).map(drop)
+    Ok(new_tags(&err))
+}
+
+/// The tags git reports as sent: "* [new tag]         v1.0 -> v1.0".
+pub(crate) fn new_tags(push_output: &str) -> Vec<String> {
+    push_output
+        .lines()
+        .filter_map(|l| l.split_once("[new tag]").map(|(_, rest)| rest))
+        .filter_map(|rest| rest.split("->").next().map(|n| n.trim().to_string()))
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 // ---- commit -------------------------------------------------------------------------
@@ -166,9 +189,14 @@ fn commit(req: &CommitRequest) -> Result<CommitDone, String> {
     }
     // Stage just the picked paths (new and deleted files too), then commit only
     // them: whatever else is in the index stays there, untouched.
-    let mut add = vec!["add", "-A", "--"];
-    add.extend(req.paths.iter().map(String::as_str));
-    git(dir, &add)?;
+    // A file already deleted with `git rm` is neither on the disk nor in the index:
+    // `git add` refuses its path, but `git commit -- <path>` takes the deletion.
+    let addable = addable_paths(dir, &req.paths)?;
+    if !addable.is_empty() {
+        let mut add = vec!["add", "-A", "--"];
+        add.extend(addable.iter().map(String::as_str));
+        git(dir, &add)?;
+    }
     let msg_file = std::env::temp_dir().join(format!("gc-commit-{}-{}.txt", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
     std::fs::write(&msg_file, req.message.trim()).map_err(|e| e.to_string())?;
     let msg_path = msg_file.to_string_lossy().into_owned();
@@ -180,11 +208,20 @@ fn commit(req: &CommitRequest) -> Result<CommitDone, String> {
     let mut done = CommitDone { commit: git(dir, &["rev-parse", "--short", "HEAD"])?, pushed: false, warning: None };
     if req.push {
         match push(dir, &req.prefs) {
-            Ok(()) => done.pushed = true,
+            Ok(_) => done.pushed = true,
             Err(e) => done.warning = Some(e),
         }
     }
     Ok(done)
+}
+
+/// The paths `git add` accepts: on the disk, or still in the index (a deletion not staged yet).
+fn addable_paths(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let listed = git(dir, &args)?;
+    let in_index: std::collections::HashSet<&str> = listed.split('\0').filter(|s| !s.is_empty()).collect();
+    Ok(paths.iter().filter(|p| dir.join(p).exists() || in_index.contains(p.as_str())).cloned().collect())
 }
 
 #[derive(Deserialize)]
@@ -260,7 +297,7 @@ pub async fn git_commit_message(req: MessageRequest) -> Result<Option<String>, S
 // ---- sync ----------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn git_push(dir: String, prefs: Option<GitPrefs>) -> Result<(), String> {
+pub async fn git_push(dir: String, prefs: Option<GitPrefs>) -> Result<Vec<String>, String> {
     blocking(move || push(Path::new(&dir), &prefs.unwrap_or_default())).await
 }
 
@@ -785,6 +822,32 @@ mod tests {
         let b = parse_branches(s);
         let names: Vec<(&str, Option<&str>, bool)> = b.iter().map(|b| (b.name.as_str(), b.remote.as_deref(), b.current)).collect();
         assert_eq!(names, [("main", None, true), ("fix/a", None, false), ("spike", Some("origin"), false)]);
+    }
+
+    #[test]
+    fn commits_files_removed_with_git_rm() {
+        let d = std::env::temp_dir().join(format!("gc-gitops-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| git(&d, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        for f in ["a.txt", "b.txt", "c.txt"] { std::fs::write(d.join(f), "x\n").unwrap(); }
+        g(&["add", "."]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "First"]);
+        g(&["rm", "-q", "a.txt"]); // deleted and staged
+        std::fs::remove_file(d.join("b.txt")).unwrap(); // deleted, not staged
+        std::fs::write(d.join("c.txt"), "y\n").unwrap();
+        let req = CommitRequest {
+            dir: d.to_string_lossy().into(),
+            paths: vec!["a.txt".into(), "b.txt".into(), "c.txt".into()],
+            message: "Remove".into(),
+            prefs: GitPrefs { author_name: "t".into(), author_email: "t@t".into(), sign: Some(false), ..Default::default() },
+            push: false,
+        };
+        commit(&req).unwrap();
+        assert_eq!(g(&["show", "--name-status", "--format=", "HEAD"]), "D\ta.txt\nD\tb.txt\nM\tc.txt");
+        assert_eq!(g(&["status", "--porcelain"]), "");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

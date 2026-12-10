@@ -4,6 +4,7 @@
 import type { IDecoration, IDisposable, ILink, Terminal } from "@xterm/xterm";
 import { invoke } from "@tauri-apps/api/core";
 import { PLACEHOLDER_RE, refOf, type PasteRef } from "./pastes";
+import { openFile } from "./files";
 
 /** Terminal colors: a highlighted link is drawn in negative (text color as background);
  *  paste placeholders are always drawn in `paste`, so they stand out like links. */
@@ -33,6 +34,10 @@ const ABS_STOP = /["'<>|*?`\u2500-\u257F]/;
 /** A space-free token that may be a relative path. */
 const TOKEN_RE = /[^\s"'`()<>[\]{}|\u2500-\u257F]+/g;
 const LOOKS_LIKE_PATH = /[\\/]|\.[A-Za-z0-9]{1,8}(?::\d+){0,2}[.,;:!?]*$/;
+
+/** The mouse is on a link of a terminal: Ctrl+right click there is the link's, not the menu's. */
+let overLink = false;
+export const isOverLink = () => overLink;
 
 export function registerTerminalLinks(xterm: Terminal, cwd: string, colors: LinkColors, pastes?: PasteHooks): IDisposable {
   const cache = new Map<string, Promise<Hit[]>>();
@@ -78,10 +83,20 @@ export function registerTerminalLinks(xterm: Terminal, cwd: string, colors: Link
             decorations: { underline: false, pointerCursor: false },
             activate(event) {
               if (!event.ctrlKey) return;
+              // Ctrl+right click: a file's differences (nothing for the rest).
+              const diff = event.button === 2;
+              if (diff && (h.paste || /^(https?|file):\/\//i.test(h.target))) return;
               if (h.paste) return pastes?.open(h.paste);
-              invoke("link_open", { target: h.target }).catch((err) => console.error("link_open", err));
+              if (/^(https?|file):\/\//i.test(h.target)) {
+                invoke("link_open", { target: h.target }).catch((err) => console.error("link_open", err));
+                return;
+              }
+              // A file (in the app's viewer, or Windows' app): "src/a.ts:42:7" opens on line 42.
+              const line = link.text.match(/:(\d+)(?::\d+)?[.,;:!?)\]]*$/)?.[1];
+              openFile(h.target, { line: line ? +line : undefined, diff });
             },
             hover(event) {
+              overLink = true;
               hovered = { link, decorations: [] };
               ctrl = event.ctrlKey;
               // xterm calls hover() first and only then swaps link.decorations
@@ -90,6 +105,7 @@ export function registerTerminalLinks(xterm: Terminal, cwd: string, colors: Link
               queueMicrotask(() => hovered?.link === link && highlight(ctrl));
             },
             leave() {
+              overLink = false;
               if (hovered?.link !== link) return;
               highlight(false);
               hovered = null;

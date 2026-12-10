@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, type StashEntry, type StashFile } from "./api";
 import { Icon, type IconName } from "./icons";
 import { Confirm } from "./ui";
+import { diffOnCtrlRight, joinPath, openFile } from "./files";
 import { t } from "./i18n";
 import { timeAgo } from "./model";
 
@@ -152,7 +153,8 @@ export function StashPanel({ dir, sha, summarizing, canSummarize, version, onSum
                     {list.map((f) => {
                       const [d, n] = splitPath(f.path);
                       return (
-                        <button key={f.path} className={`chg-file${f.path === shownFile?.path ? " on" : ""}`} onClick={() => setPicked(f.path)} title={f.path}>
+                        <button key={f.path} className={`chg-file${f.path === shownFile?.path ? " on" : ""}`} onClick={() => setPicked(f.path)} title={f.path}
+                          onContextMenu={(e) => f.status !== "D" && diffOnCtrlRight(e, joinPath(dir, f.path), { stash: { sha, untracked: f.untracked } })}>
                           <span className={`chg-k ${status}`}>{status}</span>
                           <span className="chg-path"><i>{d}</i>{n}</span>
                           <span className="chg-n">
@@ -171,6 +173,18 @@ export function StashPanel({ dir, sha, summarizing, canSummarize, version, onSum
 
           {count > 0 && (
             <div className="chg-diff">
+              {shownFile && shownFile.status !== "D" && (
+                <div className="chg-diff-h">
+                  <span>{shownFile.path}</span>
+                  <button className="btn sm icon" title={t("Differences between the stash and the folder (Ctrl+right click on a file)")}
+                    onClick={() => openFile(joinPath(dir, shownFile.path), { diff: true, stash: { sha, untracked: shownFile.untracked } })}>
+                    <Icon name="diff" size={13} />
+                  </button>
+                  <button className="btn sm" title={t("Open the file as it is now in the folder")} onClick={() => openFile(joinPath(dir, shownFile.path))}>
+                    <Icon name="arrowUpRight" size={13} />{t("Open file")}
+                  </button>
+                </div>
+              )}
               {shownFile && diff === "" && <p className="chg-note">{t("No preview for this file.")}</p>}
               {diffLines.map((l, i) => (
                 <div key={i} className={l.startsWith("@@") ? "hh" : l.startsWith("+") ? "ad" : l.startsWith("-") ? "rm" : ""}>{l || " "}</div>

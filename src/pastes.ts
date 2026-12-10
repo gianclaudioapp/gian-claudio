@@ -3,6 +3,7 @@
 // the backend); pastes still in the prompt are matched with the copies this
 // terminal kept when it pasted them.
 import { invoke } from "@tauri-apps/api/core";
+import { openFile } from "./files";
 
 export interface PasteRef { kind: "text" | "image"; id: number; /** "+X lines", text only. */ lines: number | null }
 
@@ -103,9 +104,10 @@ function keptFits(k: Kept, ref: PasteRef): boolean {
   return k.kind === ref.kind && (k.kind === "image" || ref.lines == null || k.lines === ref.lines);
 }
 
-export function openPaste(p: Paste) {
-  if (p.kind === "image" && p.path) return invoke("link_open", { target: p.path });
-  if (p.text != null) return invoke("paste_open_text", { text: p.text });
+/** Open a paste in the app's viewer (a text goes to a file of the data folder first). */
+export async function openPaste(p: Paste) {
+  if (p.kind === "image" && p.path) return openFile(p.path);
+  if (p.text != null) openFile(await invoke<string>("paste_text_file", { text: p.text }));
 }
 
 export function copyPaste(p: Paste) {

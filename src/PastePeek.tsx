@@ -22,7 +22,6 @@ export function PastePeek({ pref, anchor, tracker, onEnter, onLeave }: Props) {
   const [paste, setPaste] = useState<Paste | null | "loading">("loading");
   const [copied, setCopied] = useState<"ok" | "error" | null>(null);
   const box = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -32,24 +31,38 @@ export function PastePeek({ pref, anchor, tracker, onEnter, onLeave }: Props) {
     return () => { alive = false; };
   }, [pref.kind, pref.id, pref.lines, tracker]);
 
-  // Above or below the placeholder, wherever there is more room; kept inside the window.
-  // Measured again whenever its size changes: an image grows once it has loaded.
+  // Below the placeholder if it fits, else above if it fits, else on the side with more room,
+  // with its height capped to that room (the text or image inside shrinks and scrolls): it
+  // never leaves the window. Placed straight on the element, measured again whenever its
+  // content changes (text and images arrive after "Loading…") and when the window resizes.
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
+    let last = "";
     const place = () => {
+      el.style.maxHeight = "";
       const { width, height } = el.getBoundingClientRect();
-      const below = window.innerHeight - anchor.bottom;
-      const top = below >= height + GAP + MARGIN || below > anchor.top
-        ? Math.min(anchor.bottom + GAP, window.innerHeight - height - MARGIN)
-        : Math.max(MARGIN, anchor.top - height - GAP);
-      const left = Math.max(MARGIN, Math.min(anchor.left - 14, window.innerWidth - width - MARGIN));
-      setPos({ left, top: Math.max(MARGIN, top) });
+      const vh = window.innerHeight, vw = window.innerWidth;
+      const roomBelow = vh - anchor.bottom - GAP - MARGIN;
+      const roomAbove = anchor.top - GAP - MARGIN;
+      const below = roomBelow >= height || (roomAbove < height && roomBelow >= roomAbove);
+      const room = Math.max(80, below ? roomBelow : roomAbove);
+      const h = Math.min(height, room, vh - MARGIN * 2);
+      const top = Math.max(MARGIN, Math.min(below ? anchor.bottom + GAP : anchor.top - GAP - h, vh - MARGIN - h));
+      const left = Math.max(MARGIN, Math.min(anchor.left - 14, vw - width - MARGIN));
+      const key = `${left}:${top}:${h}`;
+      el.style.maxHeight = `${h}px`;
+      if (key === last) return;
+      last = key;
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
     };
     place();
+    // Its own size changes when we cap it: watch the content instead.
     const ro = new ResizeObserver(place);
-    ro.observe(el);
-    return () => ro.disconnect();
+    for (const child of el.children) ro.observe(child);
+    window.addEventListener("resize", place);
+    return () => { ro.disconnect(); window.removeEventListener("resize", place); };
   }, [anchor, paste]);
 
   const title = pref.kind === "text" ? t("Pasted text #{n}", { n: pref.id }) : t("Image #{n}", { n: pref.id });
@@ -91,7 +104,7 @@ export function PastePeek({ pref, anchor, tracker, onEnter, onLeave }: Props) {
 
   return (
     <div ref={box} className={`peek ${pref.kind}`} role="dialog" aria-label={title}
-      style={pos ? { left: pos.left, top: pos.top } : { left: -9999, top: 0 }}
+      style={{ left: -9999, top: 0 }}
       onMouseEnter={onEnter} onMouseLeave={onLeave}>
       <div className="pk-h">
         <span className="pk-ic"><Icon name={pref.kind === "text" ? "file" : "image"} size={14} /></span>

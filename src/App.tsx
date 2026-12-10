@@ -30,7 +30,14 @@ import { StashPanel } from "./StashPanel";
 import { terminalActions } from "./Terminal";
 import { Account, AppState, Chat, CommitLength, Context, GitPrefs, HistoryEntry, repoKey, newId, timeAgo, accVars, uniqueDirName, workingDir, terminalFontSize, isNewerVersion, versionNumber, TERMINAL_SCALE_MAX, TERMINAL_SCALE_MIN, slug } from "./model";
 import { ReadOnlyChat } from "./ReadOnlyChat";
+import { FileView, type DiffSource } from "./FileView";
+import { QuickOpen } from "./QuickOpen";
+import { askHandoff, editApi, editors, fileTabId, filesApi, joinPath, opensInApp, pathOfFileTab, setFileOpener, stashOfFileTab, type OpenOpts } from "./files";
+import { UnsavedDialog } from "./UnsavedDialog";
+import { listen } from "@tauri-apps/api/event";
+import { baseName, extOf } from "./formats";
 import { SettingsPage } from "./SettingsPage";
+import { defaultKey, keyLabel, keyOf, loadKeyboardLayout, matches, setGlobalKey, setShortcutOverrides } from "./shortcuts";
 import { LaunchSpec, Terminal } from "./Terminal";
 import { Confirm, ContextMenu, Dialog } from "./ui";
 import { AppUpdateState, appVersion, checkAppUpdate, installAppUpdate, isBeta } from "./updates";
@@ -38,7 +45,7 @@ import { lang, resolveLang, setLang, t, tn } from "./i18n";
 
 /*
  * Tab ids: "<contextId>" (its current chat), "new", "edit:<ctx>", "history:<ctx>",
- * "read:<ctx>:<sessionId>", "accounts", "settings", "aux:<id>" (login/install terminals).
+ * "read:<ctx>:<sessionId>", "file:<ctx>:<path>", "accounts", "settings", "aux:<id>" (login/install terminals).
  */
 const NEW = "new";
 const ACCOUNTS = "accounts";
@@ -49,7 +56,7 @@ const ACTIVE_MS = 1500;
 const INSTALL_CMD = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"];
 
 const ctxOfTab = (t: string | null) =>
-  !t ? null : t.startsWith("edit:") || t.startsWith("history:") || t.startsWith("sandboxes:") || t.startsWith("read:") ? t.split(":")[1] : null;
+  !t ? null : t.startsWith("edit:") || t.startsWith("history:") || t.startsWith("sandboxes:") || t.startsWith("read:") || t.startsWith("file:") ? t.split(":")[1] : null;
 
 interface AuxTab {
   label: string;
@@ -76,6 +83,18 @@ export default function App() {
   runsRef.current = runs;
   const [aux, setAux] = useState<Record<string, AuxTab>>({});
   const [readEntries, setReadEntries] = useState<Record<string, HistoryEntry>>({});
+  /** File tabs: the line to show first, and the git letter of the file. */
+  const [fileLines, setFileLines] = useState<Record<string, { n: number; at: number }>>({});
+  // File tabs asked to show their differences (Ctrl+right click), and what a sandbox's files are compared with.
+  const [fileDiffAsk, setFileDiffAsk] = useState<Record<string, { at: number }>>({});
+  const [sbxDiffBase, setSbxDiffBase] = useState<Record<string, "main" | "head">>({});
+  const [fileGit, setFileGit] = useState<Record<string, string>>({});
+  /** File tabs with unsaved edits, and the question about them (closing a tab, or quitting). */
+  const [fileDirty, setFileDirty] = useState<Record<string, boolean>>({});
+  const [unsavedAsk, setUnsavedAsk] = useState<{ tabs: string[]; quitting: boolean } | null>(null);
+  /** Files opened lately, per context (newest first), for Ctrl+P. */
+  const [recentFiles, setRecentFiles] = useState<Record<string, string[]>>({});
+  const [quickOpen, setQuickOpen] = useState(false);
   const [historyCounts, setHistoryCounts] = useState<Record<string, number>>({});
   const [historyVersion, setHistoryVersion] = useState(0);
   const [accountsVersion, setAccountsVersion] = useState(0);
@@ -91,10 +110,12 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [cookingOpen, setCookingOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
-  /** The key above Tab as this keyboard labels it, for the terminal shortcut hint. */
-  const [shellKey, setShellKey] = useState("`");
+  /** Bumped once the keyboard's key names are read: the hints are drawn again. */
+  const [, setKbReady] = useState(0);
   const workRef = useRef<HTMLDivElement>(null);
   const toggleShellRef = useRef<() => void>(() => {});
+  /** The context Ctrl+P lists files of (the current tab's), if any. */
+  const quickOpenCtxRef = useRef<() => Context | undefined>(() => undefined);
   /** For "x min ago" labels: a slow clock, so the whole app isn't redrawn twice a second. */
   const [now, setNow] = useState(Date.now());
   /** Chats that printed something in the last ACTIVE_MS: "working" until their hooks report. */
@@ -121,8 +142,8 @@ export default function App() {
       checkClaude(true);
       appVersion().then(setAppVer);
       api.shellsList().then(setShellList);
-      (navigator as unknown as { keyboard?: { getLayoutMap?: () => Promise<Map<string, string>> } }).keyboard?.getLayoutMap?.()
-        .then((m) => { const k = m.get("Backquote"); if (k) setShellKey(k); }).catch(() => {});
+      // The keyboard's own key names, for the shortcut hints ("\\" above Tab on an Italian keyboard).
+      loadKeyboardLayout().then(() => setKbReady((n) => n + 1));
       // Development builds are not installed: no update prompt there.
       if (!import.meta.env.DEV) checkApp(true);
       const counts = await Promise.all(s.contexts.map(async (c) => [c.id, (await api.historyList(c.dirName).catch(() => [])).length] as const));
@@ -145,12 +166,17 @@ export default function App() {
     root.style.setProperty("--accent", state.settings.accent);
   }, [state?.settings.theme, state?.settings.accent]);
 
+  // Shortcuts changed in the settings (read by `matches`); the global one is registered again.
+  setShortcutOverrides(state?.settings.keys);
+  const globalKey = state ? (state.settings.keys?.showApp ?? defaultKey("showApp")) : null;
+  useEffect(() => { if (globalKey) setGlobalKey(globalKey).catch(() => {}); }, [globalKey]);
+
   // Ctrl + the key above Tab shows or hides the terminal panel (captured first,
   // so the terminal doesn't get it). Ctrl+J would be VS Code's, but Claude Code
   // uses it for a new line.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.code !== "Backquote" || !e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+      if (!matches(e, "shellPanel")) return;
       e.preventDefault();
       e.stopPropagation();
       toggleShellRef.current();
@@ -162,7 +188,7 @@ export default function App() {
   // Ctrl+Shift+Space opens "Cooking" from anywhere (captured before the terminal).
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.code !== "Space" || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return;
+      if (!matches(e, "cooking")) return;
       e.preventDefault();
       e.stopPropagation();
       setCookingOpen((o) => !o);
@@ -171,10 +197,23 @@ export default function App() {
     return () => window.removeEventListener("keydown", key, true);
   }, []);
 
+  // Ctrl+P opens a file of the current context (captured before the terminal).
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (!matches(e, "quickOpen")) return;
+      if (!quickOpenCtxRef.current()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setQuickOpen((o) => !o);
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, []);
+
   // F11 toggles full screen (captured first, so the terminal doesn't get it).
   useEffect(() => {
     const key = async (e: KeyboardEvent) => {
-      if (e.key !== "F11" || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (!matches(e, "fullscreen")) return;
       e.preventDefault();
       e.stopPropagation();
       const w = getCurrentWindow();
@@ -264,7 +303,23 @@ export default function App() {
     update((s) => ({ ...s, openTabs: s.openTabs.includes(id) ? s.openTabs : [...s.openTabs, id], activeTab: id }));
   }
 
+  /** Close a tab; a file with unsaved edits asks first. */
   function closeTab(id: string) {
+    if (id.startsWith("file:") && editors.get(id)?.dirty()) {
+      openTab(id);
+      setUnsavedAsk({ tabs: [id], quitting: false });
+      return;
+    }
+    closeTabNow(id);
+  }
+
+  function closeTabNow(id: string) {
+    setFileDirty((f) => {
+      if (!(id in f)) return f;
+      const next = { ...f };
+      delete next[id];
+      return next;
+    });
     setRuns((r) => {
       if (!(id in r)) return r;
       const next = { ...r };
@@ -289,7 +344,7 @@ export default function App() {
 
   // ---- chats ------------------------------------------------------------------
   /** Start `claude` for the context's chat: resume it when Claude Code has a transcript. */
-  async function launch(ctx: Context, chat: Chat, fresh: boolean) {
+  async function launch(ctx: Context, chat: Chat, fresh: boolean, firstPrompt?: string) {
     const acc = accountOf(ctx.accountId);
     const cwd = workingDir(ctx);
     let resume = !fresh && (await api.sessionExists(acc.configDir, cwd, chat.sessionId));
@@ -318,6 +373,8 @@ export default function App() {
     const ptyId = newId();
     const statusFile = await api.statusSettingsFile(ptyId, acc.id);
     if (statusFile) args.push("--settings", statusFile);
+    // A task to start with (a single line: cmd.exe cuts multi-line arguments).
+    if (firstPrompt) args.push(firstPrompt.replace(/\s+/g, " "));
     const env: Record<string, string> = acc.configDir ? { CLAUDE_CONFIG_DIR: acc.configDir } : {};
     spawnedAt.current[ctx.id] = Date.now();
     markQuiet(ctx.id);
@@ -357,17 +414,17 @@ export default function App() {
    * Replace the context's chat with a new one. The old chat is stopped and
    * archived (with its summary) first, so the new chat starts knowing about it.
    */
-  async function startNewChat(ctx: Context) {
+  async function startNewChat(ctx: Context, firstPrompt?: string) {
     if (startingChat.current.has(ctx.id)) return;
     startingChat.current.add(ctx.id);
     try {
-      await newChatSteps(ctx);
+      await newChatSteps(ctx, firstPrompt);
     } finally {
       startingChat.current.delete(ctx.id);
     }
   }
 
-  async function newChatSteps(ctx: Context) {
+  async function newChatSteps(ctx: Context, firstPrompt?: string) {
     const old = ctx.chat;
     const chat: Chat = { sessionId: newId(), name: t("New chat"), startedAt: Date.now() };
     const next = { ...ctx, chat, lastUsed: Date.now() };
@@ -401,7 +458,17 @@ export default function App() {
       const now = stateRef.current;
       if (!now?.contexts.some((c) => c.id === ctx.id) || !now.openTabs.includes(ctx.id)) return;
     }
-    await launch(next, chat, true);
+    await launch(next, chat, true, firstPrompt);
+  }
+
+  /**
+   * "Ask Claude" in the editor found that other files must change too: a new chat
+   * in the context does the whole job. The task goes in a file the chat reads.
+   */
+  async function handoff(ctx: Context, task: string) {
+    const path = await askHandoff(task);
+    openTab(ctx.id);
+    await startNewChat(ctx, t("Read the task in the file {path} and do it.", { path }));
   }
 
   /** Mark a past chat as important; the first time, Claude writes a detailed summary. */
@@ -695,6 +762,20 @@ export default function App() {
       .sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0));
   }, [state?.contexts, query]);
 
+  // Quitting with unsaved files (kept by "evergreen" they aren't lost): the question first.
+  const anyUnsaved = !state?.settings.keepUnsaved && Object.values(fileDirty).some(Boolean);
+  useEffect(() => { editApi.setUnsaved(anyUnsaved); }, [anyUnsaved]);
+  useEffect(() => {
+    const un = listen("quit-requested", () => {
+      const tabs = Object.keys(fileDirtyRef.current).filter((id) => fileDirtyRef.current[id] && editors.get(id)?.dirty());
+      if (stateRef.current?.settings.keepUnsaved || tabs.length === 0) { api.quitNow(); return; }
+      setUnsavedAsk({ tabs, quitting: true });
+    });
+    return () => { un.then((f) => f()); };
+  }, []);
+  const fileDirtyRef = useRef(fileDirty);
+  fileDirtyRef.current = fileDirty;
+
   if (!state) {
     return (
       <div className="boot">
@@ -735,8 +816,9 @@ export default function App() {
     .sort((a, b) => (a.state === b.state ? (a.info?.since ?? 0) - (b.info?.since ?? 0) : a.state === "waiting" ? -1 : 1));
   const shellPanel = state.settings.shellPanel ?? { side: "bottom" as const, size: 260 };
   const shellOpen = !!activeCtx && !!shells[activeCtx.id]?.open;
-  const shellHint = `Ctrl+${shellKey}`;
+  const shellHint = keyLabel(keyOf("shellPanel"));
   toggleShellRef.current = () => activeCtx && toggleShell(activeCtx);
+  quickOpenCtxRef.current = () => ctxById(ctxOfTab(activeRef.current) ?? activeRef.current);
   const win = {
     minimize: () => getCurrentWindow().minimize(),
     toggleMaximize: () => getCurrentWindow().toggleMaximize(),
@@ -770,7 +852,7 @@ export default function App() {
         { label: dark ? t("Light theme") : t("Dark theme"), onClick: () => update((x) => ({ ...x, settings: { ...x.settings, theme: dark ? "light" : "dark" } })) },
         { label: t("Larger terminal text"), disabled: s.settings.terminalScale >= TERMINAL_SCALE_MAX, onClick: () => setScale(10) },
         { label: t("Smaller terminal text"), disabled: s.settings.terminalScale <= TERMINAL_SCALE_MIN, onClick: () => setScale(-10) },
-        { label: t("Full screen"), hint: "F11", separator: true, onClick: win.toggleFullscreen },
+        { label: t("Full screen"), hint: keyLabel(keyOf("fullscreen")), separator: true, onClick: win.toggleFullscreen },
       ] },
       { label: t("Window"), items: [
         { label: t("Minimize"), onClick: win.minimize },
@@ -783,7 +865,7 @@ export default function App() {
     ];
   }
 
-  function tabMeta(id: string): { label: string; icon?: IconName; dot?: boolean; waiting?: boolean; acc?: Account; sandbox?: boolean } | null {
+  function tabMeta(id: string): { label: string; icon?: IconName; dot?: boolean; waiting?: boolean; acc?: Account; sandbox?: boolean; title?: string; git?: string; unsaved?: boolean } | null {
     if (id === NEW) return { label: t("New context"), icon: "plus" };
     if (id === SEARCH) return { label: t("Search across past chats"), icon: "search" };
     if (id.startsWith("usage:")) {
@@ -800,6 +882,12 @@ export default function App() {
     if (id.startsWith("history:")) return { label: t("Past chats · {context}", { context: c.name }), icon: "clock", acc };
     if (id.startsWith("sandboxes:")) return { label: c.name, icon: "box", sandbox: true, acc };
     if (id.startsWith("read:")) return readEntries[id] ? { label: readEntries[id].name, icon: "lock", acc } : null;
+    if (id.startsWith("file:")) {
+      const path = pathOfFileTab(id);
+      const img = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif"].includes(extOf(path));
+      if (stashOfFileTab(id)) return { label: baseName(path), icon: "stash", title: t("{path} · in a stash", { path }) };
+      return { label: baseName(path), icon: img ? "image" : "file", title: path, git: fileGit[id] || undefined, unsaved: !!fileDirty[id] };
+    }
     if (c.sandbox) return { label: c.chat?.name ?? c.name, icon: "box", sandbox: true, dot: isWorking(id), waiting: isWaiting(id), acc };
     return { label: c.chat?.name ?? c.name, dot: isWorking(id), waiting: isWaiting(id), acc };
   }
@@ -808,6 +896,48 @@ export default function App() {
     setSearchQuery(q);
     openTab(SEARCH);
   }
+
+  /** Open a file in its tab, in the context `ctxId` (its folders, its account for Claude). */
+  function openFileTab(ctxId: string, path: string, line?: number, opts?: OpenOpts) {
+    const id = fileTabId(ctxId, path, opts?.stash);
+    if (line) setFileLines((l) => ({ ...l, [id]: { n: line, at: Date.now() } }));
+    if (opts?.diff) setFileDiffAsk((d) => ({ ...d, [id]: { at: Date.now() } }));
+    setRecentFiles((r) => ({ ...r, [ctxId]: [path, ...(r[ctxId] ?? []).filter((x) => x.toLowerCase() !== path.toLowerCase())].slice(0, 12) }));
+    openTab(id);
+  }
+
+  /** Open a file asked for anywhere (terminal link, paste, panel): the viewer or Windows' app. */
+  async function openAnyFile(path: string, opts?: OpenOpts) {
+    const ctx = ctxById(ctxOfTab(activeRef.current) ?? activeRef.current);
+    // A stash's version: not on the disk, always in the viewer.
+    if (ctx && opts?.stash) return openFileTab(ctx.id, path, opts.line, opts);
+    const st = await filesApi.stat(path);
+    if (opts?.system || !ctx || st?.[2] || !opensInApp(path, stateRef.current?.settings.fileOpen)) {
+      filesApi.openSystem(path).catch(() => {});
+      return;
+    }
+    openFileTab(ctx.id, path, opts?.line, opts);
+  }
+
+  /** What a file tab's differences compare with: the last commit, or for a sandbox's file the main folder (or its commit), or for a stash's version the folder. */
+  function diffSourceOf(c: Context, id: string, path: string): DiffSource {
+    const ref = stashOfFileTab(id);
+    if (ref) return { kind: "stash", ref };
+    const sb = c.sandbox;
+    const norm = (p: string) => p.replace(/\//g, "\\").replace(/[\\]+$/, "").toLowerCase();
+    if (sb && norm(path).startsWith(norm(sb.root) + "\\")) {
+      const parent = ctxById(sb.parentId);
+      const target = sb.repo ?? (parent ? workingDir(parent) : null);
+      const rel = path.slice(norm(sb.root).length + 1);
+      return {
+        kind: "sandbox", mainPath: target ? joinPath(target, rel) : null, base: sb.kind === "git" ? sbxDiffBase[c.id] ?? "main" : "main",
+        git: sb.kind === "git", onBase: (b) => setSbxDiffBase((x) => ({ ...x, [c.id]: b })),
+      };
+    }
+    return { kind: "head" };
+  }
+  // Not a hook: this runs after the early return above. The opener always sees the latest state.
+  setFileOpener(openAnyFile);
 
   /** Open a past chat (from history or search) read-only. */
   function openPast(ctxId: string, e: HistoryEntry) {
@@ -884,7 +1014,7 @@ export default function App() {
 
       <div className="wrap">
         <div className="titlebar" data-tauri-drag-region>
-          <Cooking items={cooking} open={cookingOpen} now={now} shortcut="Ctrl+Shift+Space"
+          <Cooking items={cooking} open={cookingOpen} now={now} shortcut={keyLabel(keyOf("cooking"))}
             onToggle={() => setCookingOpen((o) => !o)} onClose={() => setCookingOpen(false)}
             onOpen={(id) => { setCookingOpen(false); const c = ctxById(id); if (c) openContext(c); }} />
           {import.meta.env.DEV && (
@@ -909,7 +1039,7 @@ export default function App() {
               const m = tabMeta(id);
               if (!m) return null;
               return (
-                <div key={id} className={`tab${active === id ? " on" : ""}${m.sandbox ? " sbx" : ""}`} onClick={() => openTab(id)} title={m.label}
+                <div key={id} className={`tab${active === id ? " on" : ""}${m.sandbox ? " sbx" : ""}${m.unsaved ? " unsaved" : ""}`} onClick={() => openTab(id)} title={m.title ?? m.label}
                   onMouseDown={(e) => e.button === 1 && e.preventDefault()}
                   onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); closeTab(id); } }}>
                   {m.sandbox ? (
@@ -917,7 +1047,9 @@ export default function App() {
                     <span className="sbx-ic"><Icon name="box" size={14} />{m.waiting ? <span className="dot waiting" /> : m.dot && <span className="dot" />}</span>
                   ) : m.waiting ? <span className="dot waiting" /> : m.dot ? <span className="dot" /> : m.icon && <Icon name={m.icon} size={14} />}
                   <span className="label">{m.label}</span>
+                  {m.git && <span className={`tab-git s-${m.git}`}>{m.git}</span>}
                   {m.acc && <span className="ini acc-c" style={accVars(m.acc.color)}>{m.acc.name[0]?.toUpperCase()}</span>}
+                  {m.unsaved && <span className="tab-unsaved" title={t("Unsaved")} />}
                   <button className="close" title={t("Close")} onClick={(e) => { e.stopPropagation(); closeTab(id); }}><Icon name="x" size={14} /></button>
                 </div>
               );
@@ -964,6 +1096,32 @@ export default function App() {
             return <ReadOnlyChat key={active} entry={readEntries[active]} currentChatBusy={isWorking(c.id)} onResume={(p) => resumeInCurrent(c, p)}
               onToggleImportant={(on) => setImportant(c, readEntries[active], on)} />;
           })()}
+          {state.openTabs.filter((id) => id.startsWith("file:")).map((id) => {
+            const c = ctxById(ctxOfTab(id));
+            if (!c) return null;
+            const acc = accountOf(c.accountId);
+            return (
+              <div key={id} className="fv-host" style={{ display: active === id ? "flex" : "none" }}>
+                <FileView path={pathOfFileTab(id)} visible={active === id} line={fileLines[id]} fontSize={terminalFontSize(state.settings.terminalScale)}
+                  diff={diffSourceOf(c, id, pathOfFileTab(id))} showDiff={fileDiffAsk[id]}
+                  wrap={state.settings.editorWrap ?? true}
+                  onWrap={(on) => update((s) => ({ ...s, settings: { ...s.settings, editorWrap: on } }))}
+                  formats={state.settings.formats}
+                  onSaveFormat={(ext, choice) => update((s) => ({ ...s, settings: { ...s.settings, formats: { ...(s.settings.formats ?? {}), [ext]: choice } } }))}
+                  claude={{
+                    configDir: acc.configDir, apiKeyAccount: acc.kind === "apikey" ? acc.id : null,
+                    model: state.settings.summaryModel === "off" ? "sonnet" : state.settings.summaryModel,
+                    accountName: acc.name, accountColor: acc.color,
+                  }}
+                  onGitStatus={(g) => setFileGit((f) => (f[id] === g ? f : { ...f, [id]: g }))}
+                  tabId={id} keepUnsaved={!!state.settings.keepUnsaved} claudeBusy={isWorking(c.id)}
+                  dirs={[workingDir(c), ...c.folders.filter((_, i) => i !== c.workingIndex).map((f) => f.path)]}
+                  askApplyNow={!!state.settings.askApplyNow}
+                  onHandoff={(task) => handoff(c, task)}
+                  onDirty={(d) => setFileDirty((f) => (!!f[id] === d ? f : { ...f, [id]: d }))} />
+              </div>
+            );
+          })}
           {active === ACCOUNTS && (
             <AccountsPage accounts={state.accounts} contexts={state.contexts.filter((c) => !c.sandbox)} version={accountsVersion}
               onAdd={addAccount} onUpdate={updateAccount} onRemove={removeAccount} onLogin={login}
@@ -1079,6 +1237,17 @@ export default function App() {
         </main>
       </div>
 
+      {quickOpen && (() => {
+        const c = quickOpenCtxRef.current();
+        if (!c) return null;
+        const dir = workingDir(c);
+        const dirs = c.sandbox ? [dir] : [dir, ...c.folders.map((f) => f.path).filter((x) => x.toLowerCase() !== dir.toLowerCase())];
+        const changed = (repo[dir]?.repo?.files ?? []).filter((f) => f.status !== "D")
+          .map((f) => ({ path: `${dir.replace(/[\\/]+$/, "")}\\${f.path.replace(/\//g, "\\")}`, status: f.status }));
+        return <QuickOpen dirs={dirs} recent={recentFiles[c.id] ?? []} changed={changed}
+          onOpen={(path, system) => (system ? filesApi.openSystem(path).catch(() => {}) : openFileTab(c.id, path))}
+          onClose={() => setQuickOpen(false)} />;
+      })()}
       {ctxMenu && (
         <ContextMenu x={ctxMenu.x} y={ctxMenu.y} onClose={() => setCtxMenu(null)} items={[
           { label: t("Past chats ({n})", { n: historyCounts[ctxMenu.ctx.id] ?? 0 }), icon: "clock", onClick: () => openTab(`history:${ctxMenu.ctx.id}`) },
@@ -1133,6 +1302,16 @@ export default function App() {
       {detaching?.chat && (
         <SandboxDialog dir={workingDir(detaching)} defaultName={slug(detaching.chat.name) || "sandbox"} remembered={detaching.sandboxCopy}
           onCancel={() => setDetaching(null)} onCreate={(input) => createSandbox(detaching, input)} />
+      )}
+      {unsavedAsk && (
+        <UnsavedDialog tabs={unsavedAsk.tabs} quitting={unsavedAsk.quitting} onDone={(ok, failed) => {
+          const ask = unsavedAsk;
+          setUnsavedAsk(null);
+          if (failed) { openTab(failed); return; }
+          if (!ok) return;
+          if (ask.quitting) api.quitNow();
+          else ask.tabs.forEach(closeTabNow);
+        }} />
       )}
       {deleting && !deleting.sandbox && (
         <Confirm title={t("Delete the context?")} danger confirmLabel={t("Delete context")} onClose={() => setDeleting(null)} onConfirm={() => deleteContext(deleting)}

@@ -1,6 +1,7 @@
 // Data model, persisted as state.json in %APPDATA%\GianClaudio (see api.ts).
 import type { CSSProperties } from "react";
 import { LangSetting, locale, t } from "./i18n";
+import type { FormatChoice } from "./formats";
 
 export type AccountKind = "default" | "subscription" | "apikey";
 
@@ -124,6 +125,18 @@ export interface Settings {
   updateChannel?: "stable" | "beta";
   /** Length of the commit messages Claude proposes, last picked (S, M, L); M when unset. */
   commitLength?: CommitLength;
+  /** File viewer: long lines wrap (on when unset). */
+  editorWrap?: boolean;
+  /** Unsaved edits stay (also after a restart) until saved or the tab is closed: "evergreen". */
+  keepUnsaved?: boolean;
+  /** "Ask Claude" in the editor: its changes go in at once, without the review. */
+  askApplyNow?: boolean;
+  /** Per extension: open files in the app's viewer or with Windows' default app; unset = the app decides (see files.ts). */
+  fileOpen?: Record<string, "app" | "system">;
+  /** Per extension: how an unknown format is colored (see formats.ts). */
+  formats?: Record<string, FormatChoice>;
+  /** Shortcuts changed in Settings: id → combination (see shortcuts.ts). */
+  keys?: Record<string, string>;
   /** Bumped when a default changes, to migrate older state files. */
   version: number;
 }

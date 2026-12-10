@@ -5,7 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { invoke } from "@tauri-apps/api/core";
 import { UnlistenFn, listen } from "@tauri-apps/api/event";
 import { t } from "./i18n";
-import { placeholdersNearBottom, registerTerminalLinks } from "./terminalLinks";
+import { isOverLink, placeholdersNearBottom, registerTerminalLinks } from "./terminalLinks";
 import { PasteTracker, openPaste, type ChatFiles, type PasteRef } from "./pastes";
 import { PastePeek } from "./PastePeek";
 
@@ -243,6 +243,7 @@ export function Terminal({ spec, visible, onActivity, onExit, onTitle, fontSize,
       <div className="term-host" ref={host} style={{ display: visible ? "block" : "none" }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (e.ctrlKey && isOverLink()) return;
           setMenu({ x: e.clientX, y: e.clientY, canCopy: !!actions.current?.hasSelection() });
         }} />
       {peek && visible && tracker.current && (

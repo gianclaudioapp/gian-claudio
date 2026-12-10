@@ -56,6 +56,9 @@ export interface HookStatus {
   message: string | null;
 }
 export interface SandboxSummary { text: string; at: number; base: string }
+export interface TagEntry { name: string; time: number; commit: string; subject: string; annotated: boolean }
+/** For the tag view: the name proposed from the project's version, the commit, the tags there are. */
+export interface TagInfo { suggested: string | null; source: string | null; head: string | null; headSubject: string | null; tags: TagEntry[] }
 export interface FileChange { path: string; status: "A" | "M" | "D"; added: number | null; removed: number | null }
 /** The git state of a working folder (see gitinfo.rs); the files are the changes not committed yet. */
 export interface RepoFile extends FileChange { /** Old path of a rename. */ orig?: string }
@@ -103,7 +106,8 @@ export const api = {
     invoke<CommitDone>("git_commit", { req: { ...req, prefs: req.prefs ?? undefined } }),
   gitCommitMessage: (req: { dir: string; paths: string[]; sessionId: string; cwd: string; configDir: string | null; apiKeyAccount: string | null; model: string; language: string | null; length: string }) =>
     invoke<string | null>("git_commit_message", { req }).catch(() => null),
-  gitPush: (dir: string, prefs: GitPrefs | null) => invoke("git_push", { dir, prefs }),
+  /** Resolves with the tags that went along (`--follow-tags`). */
+  gitPush: (dir: string, prefs: GitPrefs | null) => invoke<string[]>("git_push", { dir, prefs }),
   gitPull: (dir: string, prefs: GitPrefs | null) => invoke("git_pull", { dir, prefs }),
   gitFetch: (dir: string, prefs: GitPrefs | null) => invoke("git_fetch", { dir, prefs }),
   /** What git does on its own in the repo of `dir`, and the SSH keys in ~/.ssh. */
@@ -120,6 +124,17 @@ export const api = {
     invoke<StashNote | null>("git_stash_summarize", { req }).catch(() => null),
   gitBranches: (dir: string) => invoke<BranchEntry[]>("git_branches", { dir }),
   gitSwitch: (dir: string, name: string, create: boolean, remote: string | null) => invoke("git_switch", { dir, name, create, remote }),
+  /** Throw away the changes of these paths (a copy is kept a day): resolves with the id that undoes it. */
+  gitDiscard: (dir: string, paths: string[]) => invoke<string>("git_discard", { dir, paths }),
+  gitDiscardUndo: (dir: string, id: string) => invoke("git_discard_undo", { dir, id }),
+  gitTagInfo: (dir: string) => invoke<TagInfo>("git_tag_info", { dir }),
+  /** The tag names on the remote (over the network). */
+  gitTagsRemote: (dir: string, prefs: GitPrefs | null) => invoke<string[]>("git_tags_remote", { dir, prefs }),
+  gitTagCreate: (req: { dir: string; name: string; message: string; push: boolean; prefs: GitPrefs | null }) =>
+    invoke<{ pushed: boolean; warning: string | null }>("git_tag_create", { req: { ...req, prefs: req.prefs ?? undefined } }),
+  gitTagPush: (dir: string, name: string, prefs: GitPrefs | null) => invoke("git_tag_push", { dir, name, prefs }),
+  /** The annotated tags a push would take along. */
+  gitPushTags: (dir: string) => invoke<string[]>("git_push_tags", { dir }).catch(() => [] as string[]),
   sandboxCreate: (req: { source: string; contextDir: string; id: string; carry: boolean; copy: string[] }) =>
     invoke<SandboxCreated>("sandbox_create", { req }),
   sandboxRemove: (meta: string, root: string, repo: string | null, work: string, configDir: string | null) =>
@@ -208,4 +223,6 @@ export const api = {
   autostartGet: () => invoke<boolean>("autostart_get").catch(() => false),
   autostartSet: (enabled: boolean) => invoke("autostart_set", { enabled }),
   quit: () => invoke("quit_app").catch(() => {}),
+  /** Quit without asking about unsaved files (after the question). */
+  quitNow: () => invoke("quit_now").catch(() => {}),
 };

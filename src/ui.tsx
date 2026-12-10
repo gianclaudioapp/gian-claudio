@@ -149,7 +149,7 @@ function arrows(e: React.KeyboardEvent<HTMLElement>) {
 }
 
 /** Small dropdown menu anchored to its trigger button. */
-export function Menu({ items }: { items: { label: string; icon?: Parameters<typeof Icon>[0]["name"]; danger?: boolean; disabled?: boolean; onClick: () => void }[] }) {
+export function Menu({ items }: { items: { label: string; icon?: Parameters<typeof Icon>[0]["name"]; danger?: boolean; disabled?: boolean; title?: string; hint?: string; onClick: () => void }[] }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -170,9 +170,9 @@ export function Menu({ items }: { items: { label: string; icon?: Parameters<type
       {open && (
         <div className="menu" role="menu" ref={keepInside} onKeyDown={arrows}>
           {items.map((it) => (
-            <button key={it.label} role="menuitem" className={it.danger ? "danger" : ""} disabled={it.disabled}
+            <button key={it.label} role="menuitem" className={it.danger ? "danger" : ""} disabled={it.disabled} title={it.title}
               onClick={() => { setOpen(false); it.onClick(); }}>
-              {it.icon && <Icon name={it.icon} size={15} />}{it.label}
+              {it.icon && <Icon name={it.icon} size={15} />}{it.label}{it.hint && <kbd className="menu-hint">{it.hint}</kbd>}
             </button>
           ))}
         </div>
