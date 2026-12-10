@@ -10,6 +10,11 @@
 //!   same order as the message's image blocks (base64).
 //!
 //! Pastes still in the prompt (not sent yet) are matched by the frontend.
+//!
+//! The counter starts again from 1 each time Claude Code starts, also when it
+//! resumes a chat: the same id can then stand for an older paste too. Entries
+//! written since the terminal's process started (`since`) come first; older
+//! ones are only a fallback, for placeholders of the earlier runs.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -38,10 +43,43 @@ pub struct Paste {
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Lookup {
+    /// The paste sent since the process started.
     paste: Option<Paste>,
-    /// Highest paste id already sent in this session (0 when none): higher
+    /// The latest paste with this id sent before (an earlier run of the chat).
+    older: Option<Paste>,
+    /// Highest paste id sent since the process started (0 when none): higher
     /// ids are still in the prompt.
     max_sent_id: u32,
+}
+
+/// What a scan found: the latest match since the process started, the latest
+/// one before, and the highest id sent since.
+struct Found<T> {
+    current: Option<T>,
+    older: Option<T>,
+    max_id: u32,
+}
+
+impl<T> Default for Found<T> {
+    fn default() -> Self {
+        Found { current: None, older: None, max_id: 0 }
+    }
+}
+
+impl<T> Found<T> {
+    fn map<U>(self, f: impl Fn(T) -> U) -> Found<U> {
+        Found { current: self.current.map(&f), older: self.older.map(&f), max_id: self.max_id }
+    }
+}
+
+/// Whether an entry was written since `since` (ms). Its `timestamp` is ms in
+/// history.jsonl and RFC 3339 in transcripts; without one it counts as recent.
+fn is_recent(v: &Value, since: Option<i64>) -> bool {
+    let Some(since) = since else { return true };
+    let ts = v["timestamp"]
+        .as_i64()
+        .or_else(|| v["timestamp"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|d| d.timestamp_millis()));
+    ts.is_none_or(|t| t >= since)
 }
 
 fn config_base(config_dir: Option<&str>) -> Option<PathBuf> {
@@ -53,15 +91,23 @@ fn config_base(config_dir: Option<&str>) -> Option<PathBuf> {
 
 /// Find paste `id` of a session (`kind` is "text" or "image").
 #[tauri::command]
-pub async fn paste_lookup(config_dir: Option<String>, cwd: String, session_id: String, kind: String, id: u32) -> Result<Lookup, String> {
+pub async fn paste_lookup(
+    config_dir: Option<String>,
+    cwd: String,
+    session_id: String,
+    kind: String,
+    id: u32,
+    since: Option<i64>,
+) -> Result<Lookup, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = config_base(config_dir.as_deref()).ok_or("No home folder")?;
-        let mut out = Lookup::default();
-        let text = scan_history(&base, &session_id, (kind == "text").then_some(id), &mut out.max_sent_id);
-        let transcript = pty::transcript_path(config_dir.as_deref(), &cwd, &session_id);
-        let image = transcript.and_then(|t| scan_transcript(&t, &session_id, (kind == "image").then_some(id), &mut out.max_sent_id));
-        out.paste = if kind == "text" { text.map(text_paste) } else { image };
-        Ok(out)
+        let text = scan_history(&base, &session_id, (kind == "text").then_some(id), since).map(text_paste);
+        let image = pty::transcript_path(config_dir.as_deref(), &cwd, &session_id)
+            .map(|t| scan_transcript(&t, &session_id, (kind == "image").then_some(id), since))
+            .unwrap_or_default();
+        let max_sent_id = text.max_id.max(image.max_id);
+        let found = if kind == "text" { text } else { image };
+        Ok(Lookup { paste: found.current, older: found.older, max_sent_id })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -124,11 +170,11 @@ pub async fn clipboard_write_image(path: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Read the session's entries of history.jsonl: note the highest paste id,
-/// and return the text of paste `want` if asked.
-fn scan_history(base: &Path, session_id: &str, want: Option<u32>, max_id: &mut u32) -> Option<String> {
-    let file = std::fs::File::open(base.join("history.jsonl")).ok()?;
-    let mut found = None;
+/// Read the session's entries of history.jsonl: note the highest paste id
+/// sent since `since`, and find the text of paste `want` if asked.
+fn scan_history(base: &Path, session_id: &str, want: Option<u32>, since: Option<i64>) -> Found<String> {
+    let mut found = Found::default();
+    let Ok(file) = std::fs::File::open(base.join("history.jsonl")) else { return found };
     for line in lossy_lines(file) {
         if !line.contains(session_id) || !line.contains("pastedContents") {
             continue;
@@ -138,25 +184,31 @@ fn scan_history(base: &Path, session_id: &str, want: Option<u32>, max_id: &mut u
             continue;
         }
         let Some(pastes) = v["pastedContents"].as_object() else { continue };
+        let recent = is_recent(&v, since);
         for (key, p) in pastes {
             let Ok(id) = key.parse::<u32>() else { continue };
-            *max_id = (*max_id).max(id);
+            if recent {
+                found.max_id = found.max_id.max(id);
+            }
             if Some(id) == want && p["type"].as_str() == Some("text") {
-                found = p["content"].as_str().map(str::to_string).or_else(|| {
+                let text = p["content"].as_str().map(str::to_string).or_else(|| {
                     let hash = store::safe_name(p["contentHash"].as_str()?);
                     std::fs::read_to_string(base.join("paste-cache").join(format!("{hash}.txt"))).ok()
                 });
+                if text.is_some() {
+                    *(if recent { &mut found.current } else { &mut found.older }) = text;
+                }
             }
         }
     }
     found
 }
 
-/// Read the transcript's user entries: note the highest image id, and return
-/// image `want` (saved to a file) if asked.
-fn scan_transcript(path: &Path, session_id: &str, want: Option<u32>, max_id: &mut u32) -> Option<Paste> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut found = None;
+/// Read the transcript's user entries: note the highest image id sent since
+/// `since`, and find image `want` (saved to a file) if asked.
+fn scan_transcript(path: &Path, session_id: &str, want: Option<u32>, since: Option<i64>) -> Found<Paste> {
+    let mut found = Found::default();
+    let Ok(file) = std::fs::File::open(path) else { return found };
     for line in lossy_lines(file) {
         if !line.contains("\"imagePasteIds\"") {
             continue;
@@ -164,8 +216,9 @@ fn scan_transcript(path: &Path, session_id: &str, want: Option<u32>, max_id: &mu
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(ids) = v["imagePasteIds"].as_array() else { continue };
         let ids: Vec<u32> = ids.iter().filter_map(|i| i.as_u64().map(|n| n as u32)).collect();
-        if let Some(&m) = ids.iter().max() {
-            *max_id = (*max_id).max(m);
+        let recent = is_recent(&v, since);
+        if let (true, Some(&m)) = (recent, ids.iter().max()) {
+            found.max_id = found.max_id.max(m);
         }
         let Some(pos) = want.and_then(|w| ids.iter().position(|&i| i == w)) else { continue };
         let images: Vec<&Value> = v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "image").collect();
@@ -174,12 +227,15 @@ fn scan_transcript(path: &Path, session_id: &str, want: Option<u32>, max_id: &mu
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { continue };
         // A file too, so the image can be opened or copied.
         let ext = if mime.ends_with("jpeg") { "jpg" } else { mime.rsplit('/').next().unwrap_or("png") };
+        // Named after the message too: the same id can come back in a later run.
         let dir = store::data_dir().join("paste");
-        let file = dir.join(format!("chat-{}-{}.{ext}", store::safe_name(session_id), want.unwrap_or(0)));
+        let entry: String = v["uuid"].as_str().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+        let file = dir.join(format!("chat-{}-{entry}-{}.{ext}", store::safe_name(session_id), want.unwrap_or(0)));
         if !file.exists() {
             let _ = store::write_atomic(&file, &bytes);
         }
-        found = Some(image_paste(&bytes, mime, file.to_string_lossy().into_owned()));
+        let paste = Some(image_paste(&bytes, mime, file.to_string_lossy().into_owned()));
+        *(if recent { &mut found.current } else { &mut found.older }) = paste;
     }
     found
 }
@@ -275,11 +331,31 @@ mod tests {
             r#"{"display":"z","pastedContents":{"9":{"id":9,"type":"text","content":"other"}},"sessionId":"s2"}"#,
         ];
         std::fs::write(d.join("history.jsonl"), history.join("\n")).unwrap();
-        let mut max = 0;
-        assert_eq!(scan_history(&d, "s1", Some(2), &mut max).as_deref(), Some("one\ntwo\n"));
-        assert_eq!(max, 5);
-        assert_eq!(scan_history(&d, "s1", Some(5), &mut max).as_deref(), Some("inline\n"));
-        assert_eq!(scan_history(&d, "s1", Some(9), &mut max), None);
+        let f = scan_history(&d, "s1", Some(2), None);
+        assert_eq!(f.current.as_deref(), Some("one\ntwo\n"));
+        assert_eq!(f.max_id, 5);
+        assert_eq!(scan_history(&d, "s1", Some(5), None).current.as_deref(), Some("inline\n"));
+        assert_eq!(scan_history(&d, "s1", Some(9), None).current, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ids_start_again_when_the_chat_resumes() {
+        let d = temp_dir("resume");
+        let history = [
+            r#"{"pastedContents":{"1":{"id":1,"type":"text","content":"old one"},"2":{"id":2,"type":"text","content":"old two"}},"timestamp":1000,"sessionId":"s1"}"#,
+            r#"{"pastedContents":{"1":{"id":1,"type":"text","content":"new one"}},"timestamp":5000,"sessionId":"s1"}"#,
+        ];
+        std::fs::write(d.join("history.jsonl"), history.join("\n")).unwrap();
+        // Since the restart (at 3000): #1 is the new one, #2 isn't sent yet.
+        let f = scan_history(&d, "s1", Some(1), Some(3000));
+        assert_eq!((f.current.as_deref(), f.older.as_deref(), f.max_id), (Some("new one"), Some("old one"), 1));
+        let f = scan_history(&d, "s1", Some(2), Some(3000));
+        assert_eq!((f.current.as_deref(), f.older.as_deref()), (None, Some("old two")));
+        // Transcripts write the time as RFC 3339.
+        let old = serde_json::json!({ "timestamp": "1970-01-01T00:00:01Z" });
+        let new = serde_json::json!({ "timestamp": "1970-01-01T00:00:05Z" });
+        assert!(!is_recent(&old, Some(3000)) && is_recent(&new, Some(3000)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -295,9 +371,9 @@ mod tests {
         );
         let t = d.join("t.jsonl");
         std::fs::write(&t, line).unwrap();
-        let mut max = 0;
-        let p = scan_transcript(&t, "test-session", Some(4), &mut max).unwrap();
-        assert_eq!(max, 4);
+        let f = scan_transcript(&t, "test-session", Some(4), None);
+        assert_eq!(f.max_id, 4);
+        let p = f.current.unwrap();
         assert_eq!((p.width, p.height), (Some(3), Some(2)));
         let path = p.path.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), png);

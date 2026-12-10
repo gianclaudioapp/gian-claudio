@@ -128,7 +128,7 @@ export function StashPanel({ dir, sha, summarizing, canSummarize, version, onSum
 
           <div className="chg-sum">
             <div className="chg-meta">
-              <Icon name="sparkle" size={13} />
+              <Icon name="star4" size={13} />
               {summarizing ? t("Claude is writing the summary…")
                 : note?.summary ? t("Claude's summary · {time}", { time: new Date(note.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) })
                 : canSummarize ? t("No summary yet") : t("No summary: summaries are off, or there's no chat here")}

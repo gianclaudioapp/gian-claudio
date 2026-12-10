@@ -103,7 +103,7 @@ export function PastePeek({ pref, anchor, tracker, onEnter, onLeave }: Props) {
   const ready = paste !== "loading" && paste;
 
   return (
-    <div ref={box} className={`peek ${pref.kind}`} role="dialog" aria-label={title}
+    <div ref={box} className={`peek pk-${pref.kind}`} role="dialog" aria-label={title}
       style={{ left: -9999, top: 0 }}
       onMouseEnter={onEnter} onMouseLeave={onLeave}>
       <div className="pk-h">

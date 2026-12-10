@@ -139,7 +139,7 @@ export function BranchDialog({ repo, start, existing, defaultName, sandboxName, 
             <span className="len-row">
               <LengthPicker value={length} onChange={onLength} />
               <button className="btn sm" disabled={writing} onClick={propose}>
-                <Icon name="sparkle" size={14} />{writing ? t("Claude is writing…") : t("Propose")}
+                <Icon name="star4" size={14} />{writing ? t("Claude is writing…") : t("Propose")}
               </button>
             </span>
           )}

@@ -193,10 +193,10 @@ export function FormatDialog(p: Props) {
                 </div>
               </div>
               <div className="fd-ask">
-                <h3><Icon name="sparkle" size={14} />{t("None of these fits?")}</h3>
+                <h3><Icon name="star4" size={14} />{t("None of these fits?")}</h3>
                 <p>{t("Claude writes rules made for .{ext}, looking at this file. You see them and can change them before saving.", { ext: p.ext })}</p>
                 <button className="btn" disabled={!p.claude || asking} onClick={ask}>
-                  {asking ? <span className="fd-spin" /> : <Icon name="sparkle" size={14} />}{asking ? t("Claude is writing the rules…") : t("Ask Claude")}
+                  {asking ? <span className="fd-spin" /> : <Icon name="star4" size={14} />}{asking ? t("Claude is writing the rules…") : t("Ask Claude")}
                 </button>
                 {askError && <p className="fd-err">{askError}</p>}
                 {p.claude && (
@@ -208,7 +208,7 @@ export function FormatDialog(p: Props) {
             <>
               <div className="fd-rules-h">
                 <h3>{t("Rules for .{ext}", { ext: p.ext })}</h3>
-                {byClaude && <span className="fd-badge"><Icon name="sparkle" size={11} />{edited ? t("by Claude · changed") : t("by Claude")}</span>}
+                {byClaude && <span className="fd-badge"><Icon name="star4" size={11} />{edited ? t("by Claude · changed") : t("by Claude")}</span>}
               </div>
               <div className="fd-rules">
                 {rules.map((r, i) => (
@@ -240,7 +240,7 @@ export function FormatDialog(p: Props) {
                   <div className="fd-askrow">
                     {tn("Account of the context {account}", { account: <span className="tag acc-c" style={accVars(p.claude.accountColor)}>{p.claude.accountName}</span> })}
                     <button className="fd-send" disabled={asking || !instruction.trim()} onClick={askChange}>
-                      {asking ? <span className="fd-spin light" /> : <Icon name="sparkle" size={12} />}{t("Send")}
+                      {asking ? <span className="fd-spin light" /> : <Icon name="star4" size={12} />}{t("Send")}
                     </button>
                   </div>
                 </div>

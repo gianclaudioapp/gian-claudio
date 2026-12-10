@@ -96,7 +96,7 @@ export function ChangesPanel({ files, root, base, summary, summarizing, summaryO
       {count > 0 && (
         <div className="chg-sum">
           <div className="chg-meta">
-            <Icon name="sparkle" size={13} />
+            <Icon name="star4" size={13} />
             {summarizing ? t("Claude is writing the summary…")
               : summary ? t("Claude's summary · {time}", { time: new Date(summary.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) })
               : summaryOff ? t("Summaries are off in Settings") : t("No summary yet")}

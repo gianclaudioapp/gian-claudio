@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-10 · Paste & Polish
+
+### Changed
+- Everything done by Claude has the same icon as "Ask Claude" in the editor: proposing a commit message, the summaries of sandboxes and stashes, the coloring rules for a new format, resolving conflicts, and "Format the file" when Claude formats it.
+
+### Fixed
+- The preview of a pasted text or image (<kbd>Ctrl</kbd>+hover on its placeholder) showed only its title bar: a style meant for text boxes cut it to 38 pixels.
+- In a resumed chat, a new paste showed and opened an older one: Claude Code numbers pastes from #1 again each time it starts, so the same number stood for both. The pastes of the current run now come first; the older ones only for placeholders of the earlier runs.
+
 ## [0.4.0] - 2026-12-10 · Hands On
 
 ### Added

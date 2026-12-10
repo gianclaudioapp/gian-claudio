@@ -35,12 +35,18 @@ export function lineCount(text: string): number {
   return (text.replace(/\r\n?/g, "\n").match(/\n/g) ?? []).length;
 }
 
-interface Lookup { paste: Paste | null; maxSentId: number }
+/**
+ * `paste`: sent since this terminal's Claude Code started. `older`: the same id
+ * sent in an earlier run (Claude Code numbers from 1 again when it resumes a chat).
+ */
+interface Lookup { paste: Paste | null; older: Paste | null; maxSentId: number }
 
 /** One per terminal: remembers what it pasted, resolves placeholders. */
 export class PasteTracker {
   private kept: Kept[] = [];
   private found = new Map<string, Paste>();
+  /** When the terminal's Claude Code started: its numbering begins there. */
+  private since = Date.now();
 
   constructor(private chat: ChatFiles | null, private placeholdersOnScreen: () => PasteRef[]) {}
 
@@ -59,17 +65,19 @@ export class PasteTracker {
     const cached = this.found.get(key);
     if (cached) return cached;
     let maxSent = 0;
+    let older: Paste | null = null;
     if (this.chat) {
-      const res = await invoke<Lookup>("paste_lookup", { ...this.chat, kind: ref.kind, id: ref.id }).catch(() => null);
+      const res = await invoke<Lookup>("paste_lookup", { ...this.chat, kind: ref.kind, id: ref.id, since: this.since }).catch(() => null);
       if (res?.paste && fits(res.paste, ref)) {
         this.found.set(key, res.paste);
         return res.paste;
       }
       maxSent = res?.maxSentId ?? 0;
+      if (res?.older && fits(res.older, ref)) older = res.older;
     }
-    if (ref.id <= maxSent) return null; // sent, but its content is gone
-    const kept = this.matchUnsent(ref, maxSent);
-    if (!kept) return null;
+    // Not sent in this run: still in the prompt, or a placeholder of an earlier run.
+    const kept = ref.id > maxSent ? this.matchUnsent(ref, maxSent) : null;
+    if (!kept) return older;
     const paste: Paste | null = kept.kind === "text"
       ? { kind: "text", text: kept.text, path: null, dataUrl: null, width: null, height: null, bytes: new Blob([kept.text]).size }
       : await invoke<Paste>("paste_image_file", { path: kept.path }).catch(() => null);

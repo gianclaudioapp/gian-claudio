@@ -934,7 +934,7 @@ export function FileView(p: Props) {
           <button className="ib" title={t("Open with the default app")} onClick={openSystem}><Icon name="arrowUpRight" size={15} /></button>
           <Menu items={[
             ...(editable ? [{
-              label: `${t("Format the file")} · ${formatter ?? "Claude"}`, icon: "wrench" as const, hint: keyLabel(keyOf("format")),
+              label: `${t("Format the file")} · ${formatter ?? "Claude"}`, icon: formatter ? "wrench" as const : "star4" as const, hint: keyLabel(keyOf("format")),
               disabled: !!merging || !!busy || (!formatter && !p.claude),
               title: formatter ? t("With the project's formatter") : p.claude ? t("No formatter in the project: Claude formats it") : t("No formatter in the project, and Claude is off"),
               onClick: () => { formatFile(); },
